@@ -55,6 +55,12 @@ class FakeGateway:
         return None
 
 
+class AmbiguousCreateGateway(FakeGateway):
+    def create_interaction(self, **kwargs):
+        self.create_calls.append(kwargs)
+        raise TimeoutError("Simulated lost create response")
+
+
 class ReattachingGateway(FakeGateway):
     def __init__(self) -> None:
         super().__init__()
@@ -115,6 +121,40 @@ async def test_tui_sends_prompt_and_streams_without_persisting_text() -> None:
         database_dump = "\n".join(store._connection.iterdump())
         assert "Please do cloud work" not in database_dump
         assert "Cloud response" not in database_dump
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_create_is_not_retried_and_blocks_another_turn() -> None:
+    gateway = AmbiguousCreateGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = "Run one cloud operation"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        conversation = store.latest_conversation()
+        assert conversation is not None
+        interaction = store.latest_interaction(conversation.conversation_id)
+        assert interaction is not None
+        assert interaction.status == "outcome_unknown"
+        assert interaction.remote_id is None
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("retried automatically" in source for source in sources)
+        assert any("Check Gemini activity" in source for source in sources)
+
+        app.query_one("#prompt", Input).value = "Do not send this as a second turn"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert len(gateway.create_calls) == 1
+        refreshed = store.get_conversation(conversation.conversation_id)
+        assert refreshed is not None
+        assert refreshed.status == "outcome_unknown"
+
     store.close()
 
 

@@ -7,7 +7,7 @@
 ## Текущий статус реализации — 2026-12-08
 
 - Runtime обновлён на **Python 3.15.x** (`requires-python = ">=3.15,<3.16"`). Официальный Python 3.15.3 опубликован 8 декабря; реализация проверена на Python 3.15.2 и `google-genai 3.8.0` на Linux и macOS.
-- На macOS выполнены `uv sync`, `pytest` (**29 passed**), `ruff 0.17.6 check`, `ruff format --check`; `target-version = "py315"`. GitHub Actions для `432be37` и Python 3.15-инкремента `3c28974` завершился успешно.
+- Runtime — Python 3.15.x; на macOS для `3c28974` выполнялись `uv sync`, `pytest` (**29 passed**), `ruff 0.17.6 check`, `ruff format --check`. После добавления теста в текущем локальном checkout Python 3.15.2: **30 passed**, Ruff check/format-check успешны; `target-version = "py315"`. GitHub Actions для `432be37`, `3c28974` и `a0c2796` завершился успешно.
 - Есть первый рабочий срез: Textual chat, Gemini SDK gateway с `v1beta`, background Interactions, потоковый адаптер, ID-only SQLite, список/выбор/удаление Environments, продолжение завершённого разговора и удалённая отмена с ожиданием terminal status.
 - P0 проверен только по SDK-схеме и официальной документации; **live API-запросов не выполнялось**. Реальный end-to-end Managed Agent stream ещё не проверен. Reattach сохранённого активного Interaction по ID теперь реализован, но его replay-поведение требует живой проверки.
 - Обычные тесты работают только с fake clients; локальные файлы и prompt/output в SQLite не сохраняются.
@@ -130,11 +130,11 @@ Interactions API выдаёт `step.start`, `step.delta`, `step.stop` и `intera
 
 ### Неоднозначный create
 
-Сохранить важную наработку нынешнего worker: **не повторять автоматически POST на создание Interaction, если запрос ушёл, но ответ потерялся**. Иначе один prompt может запуститься дважды или разветвить историю. Помечать запись `outcome_unknown`/`needs_reconciliation`, объяснять пользователю, что нельзя немедленно нажимать повтор.
+**Не повторять автоматически POST на создание Interaction, если запрос ушёл, но ответ потерялся**: один prompt может запуститься дважды или разветвить историю. В `v1beta` reference перечислены `create`, `get` по ID, `cancel` по ID и `delete` по ID; endpoint для list/search Interactions не указан. Поэтому без возвращённого ID автоматическое reconciliation невозможно: TUI помечает запись `outcome_unknown`, запрещает следующий ход в этой беседе и просит вручную проверить Gemini activity. [Interactions API reference](https://ai.google.dev/api/interactions-api)
 
 ## 6. Локальное состояние без локальной рабочей папки
 
-В Gemini Developer API можно перечислить environments, но Interaction IDs, нужные для восстановления conversation-chain, приложение должно помнить само. Документация показывает создание/получение/отмену/удаление Interactions и отдельно list environments; не следует рассчитывать на «получить все беседы для этой среды» без подтверждённого API. Поэтому минимальная локальная БД нужна для указателей.
+Environments можно перечислить через API, но Interaction IDs, нужные для восстановления conversation-chain, приложение должно помнить само. Текущий Interactions API reference документирует create/get-by-ID/cancel-by-ID/delete-by-ID, но не list/search Interactions; не следует рассчитывать на получение всех бесед для среды без подтверждённого API. Поэтому минимальная локальная БД нужна для указателей, а потерянный create ID требует ручной проверки Gemini activity.
 
 Минимальные таблицы:
 
@@ -207,7 +207,7 @@ interactions(id, conversation_id, previous_id, status, started_at,
 - Реализованы paginated Environment list + API size/file count/last access, `use`, new chat in env и подтверждённый delete.
 - `/continue` умеет получить сохранённый активный Interaction по ID и заново подключить stream; отмена блокирует удаление Environment с известным незавершённым run. `/conversations` показывает полные ID для выбора и восстановления записи.
 - Осталось проверить reattach/replay на реальном Managed Agent и улучшить reconcile после потери сети. Managed Agent не даёт подтверждённый `event_id` cursor.
-- `outcome_unknown` и блокировка auto-resubmit уже присутствуют; если POST ушёл, но ID не вернулся, автоматическое нахождение этого run не обещается.
+- `outcome_unknown` и блокировка auto-resubmit реализованы и покрыты TUI-тестом. У `v1beta` Interactions API reference нет list/search endpoint, поэтому автоматический поиск run без ID не поддерживается; документированная безопасная процедура — вручную проверить Gemini activity и не повторять prompt до выяснения результата.
 
 ### P3 — hardening/release
 
