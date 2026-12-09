@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6
@@ -16,3 +16,4 @@ jobs:
       - run: uv sync --extra dev
       - run: uv run pytest
       - run: uv run ruff check .
+      - run: uv run ruff format --check .
