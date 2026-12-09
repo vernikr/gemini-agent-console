@@ -2,7 +2,7 @@
 
 **Статус:** принято; первичная реализация начата и опубликована отдельно.  
 **Рабочее имя:** `gma` (Gemini Managed Agent Console).  
-**Репозиторий:** [vernikr/gemini-agent-console](https://github.com/vernikr/gemini-agent-console), public, commit `0577741`.
+**Репозиторий:** [vernikr/gemini-agent-console](https://github.com/vernikr/gemini-agent-console), public; initial commit `0577741`, active-reattach increment `53c8422`.
 
 ## Текущий статус реализации — 2026-12-08
 
