@@ -56,17 +56,14 @@ Ctrl-P opens the command palette even when the message input has focus or a turn
 
 ## Bulk Environment deletion
 
-Use `/delete-all-env` to preview all API-listed Environments and a safe deletion subset.
-Nothing is deleted until `/confirm-delete-all <token>` is entered with the displayed token.
-The confirmed set is fixed; subsequently created Environments are not included. Each
-candidate is rechecked immediately before deletion. Only locally tracked Environments
-whose known conversations and latest remote Interactions are terminal are eligible.
-Active, unresolved (including `requires_continuation`), untracked and unverifiable
-Environments are skipped. The API does not expose a list of all Interactions, so this
-cannot detect runs started by another client; avoid concurrent use during deletion.
-There is no automatic cancellation or automatic retry after a delete error. Cloud files
-in deleted Environments are permanently removed. Bulk deletion is blocked during an
-active local turn and the confirmation token is single-use.
+Use `/delete-all-env` to preview ALL API-listed Environments. After entering the
+shown `/confirm-delete-all <token>`, the client requests deletion of every Environment
+in that fixed snapshot, including active, untracked, and unresolved ones. There are
+no client-side Interaction-status checks or active-turn blocks for deletion. The same
+policy applies to single-Environment deletion after confirmation. Running work and
+cloud files may be permanently lost. The server may still reject a deletion; errors
+are reported and the batch continues, without automatic retries. Newly created
+Environments are not added to an already confirmed snapshot. Tokens are single-use.
 
 The message input is focused on startup. On macOS, application copy uses `pbcopy`
 instead of OSC 52 (unsupported by Apple Terminal). If a terminal forwards Cmd-V,

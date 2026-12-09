@@ -498,7 +498,16 @@ class ConsoleApp(App[None]):
             return
         command, *args = parts
         command = command.casefold().replace("_", "-")
-        if self._busy and command not in {"help", "h", "?", "cancel"}:
+        if self._busy and command not in {
+            "help",
+            "h",
+            "?",
+            "cancel",
+            "delete-all-env",
+            "confirm-delete-all",
+            "delete-env",
+            "confirm-delete",
+        }:
             await self._say(
                 "Wait for the active turn or cancel it before changing the selected Environment."
             )
@@ -723,28 +732,6 @@ class ConsoleApp(App[None]):
             )
         await self._say("\n".join(lines) + "\n\nUse `/continue <full-conversation-id>` to resume.")
 
-    async def _environment_safe_for_bulk_delete(self, environment_id: str) -> bool:
-        conversations = await asyncio.to_thread(self.store.list_conversations)
-        matching = [c for c in conversations if c.environment_id == environment_id]
-        # The API offers no Interaction list endpoint. Unknown runs cannot be reconciled.
-        if not matching:
-            return False
-        for conversation in matching:
-            if (
-                not is_terminal_status(conversation.status)
-                or not conversation.latest_interaction_id
-            ):
-                return False
-            try:
-                snapshot = await asyncio.to_thread(
-                    self.gateway.get_interaction, conversation.latest_interaction_id
-                )
-            except Exception:
-                return False
-            if snapshot.environment_id != environment_id or not is_terminal_status(snapshot.status):
-                return False
-        return True
-
     async def _request_all_environments_delete(self) -> None:
         self._pending_delete_all = None
         self._pending_delete_id = None
@@ -756,31 +743,18 @@ class ConsoleApp(App[None]):
         if not environments:
             await self._say("No Environments to delete.")
             return
-        candidates: list[str] = []
-        skipped: list[str] = []
-        for environment in environments:
-            target = (
-                candidates
-                if await self._environment_safe_for_bulk_delete(environment.environment_id)
-                else skipped
-            )
-            target.append(environment.environment_id)
+        candidates = list(dict.fromkeys(e.environment_id for e in environments))
         await self._say(
-            "## Bulk Environment deletion preview\n\n"
+            "## Delete ALL listed Environments\n\n"
             + _environment_table(environments)
-            + "\n\nEligible: "
-            + str(len(candidates))
-            + ". Skipped (unresolved, untracked, or status could not be verified): "
-            + (", ".join(f"`{_escape_markdown(i)}`" for i in skipped) or "none")
-            + ". No running Interaction will be cancelled automatically."
+            + f"\n\nWill request deletion of all {len(candidates)} Environments, "
+            "including active and untracked ones. Interaction status is NOT checked. "
+            "Running work and cloud files may be lost."
         )
-        if not candidates:
-            await self._say("Nothing can be safely deleted. Reconcile active/unknown runs first.")
-            return
         token = secrets.token_hex(4)
         self._pending_delete_all = (token, tuple(candidates))
         await self._say(
-            "This permanently deletes cloud files in the eligible Environments. "
+            "This permanently deletes cloud files in ALL listed Environments. "
             f"Type `/confirm-delete-all {token}` to confirm this exact list. "
             "New Environments will not be included."
         )
@@ -793,9 +767,6 @@ class ConsoleApp(App[None]):
             return
         deleted = 0
         for environment_id in pending[1]:
-            if not await self._environment_safe_for_bulk_delete(environment_id):
-                await self._say(f"Skipped `{_escape_markdown(environment_id)}`: status not safe.")
-                continue
             try:
                 await asyncio.to_thread(self.gateway.delete_environment, environment_id)
             except Exception as exc:
@@ -823,26 +794,6 @@ class ConsoleApp(App[None]):
             await self._say(
                 f"Could not load Environment (`{type(exc).__name__}`); nothing was deleted."
             )
-            return
-        matching = [
-            item
-            for item in await asyncio.to_thread(self.store.list_conversations)
-            if item.environment_id == environment.environment_id
-            and item.status
-            in {
-                "creating",
-                "in_progress",
-                "requires_action",
-                "requires_continuation",
-                "outcome_unknown",
-            }
-        ]
-        if matching:
-            await self._say(
-                "Deletion blocked: local metadata shows an unresolved Interaction in this "
-                "Environment. Cancel or reconcile that run before deleting the Environment."
-            )
-            self._set_status("Delete blocked by unresolved Interaction")
             return
         confirmation = environment.environment_id[-6:]
         self._pending_delete_id = environment.environment_id
@@ -888,7 +839,7 @@ class ConsoleApp(App[None]):
             "- `/continue [conversation-id]` — continue the latest or selected saved "
             "conversation.\n"
             "- `/conversations` — list locally saved IDs/statuses (no prompts or outputs).\n"
-            "- `/delete-all-env` — preview safe bulk deletion; confirm with the shown token.\n"
+            "- `/delete-all-env` — delete ALL listed Environments after confirmation.\n"
             "- `/delete-env <id>` — inspect then request deletion; confirm with the shown token.\n"
             "- `/cancel` or **Ctrl-C** — request remote cancellation and wait for "
             "terminal status.\n"

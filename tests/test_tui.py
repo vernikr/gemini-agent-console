@@ -277,14 +277,14 @@ async def test_create_with_requires_continuation_does_not_open_stream() -> None:
         await pilot.press("enter")
         await pilot.pause()
         sources = [widget.source for widget in app.query(Markdown)]
-        assert any("Deletion blocked" in source for source in sources)
-        assert app._pending_delete_id is None
+        assert any("confirm-delete" in source for source in sources)
+        assert app._pending_delete_id == "env-1"
 
     store.close()
 
 
 @pytest.mark.asyncio
-async def test_requires_continuation_is_explained_and_blocks_environment_delete() -> None:
+async def test_requires_continuation_is_explained_but_deletion_is_user_controlled() -> None:
     gateway = FakeGateway()
     store = SQLiteStore(":memory:")
     conversation = store.create_conversation(agent_id="agent-test", environment_id="env-1")
@@ -313,8 +313,8 @@ async def test_requires_continuation_is_explained_and_blocks_environment_delete(
         await pilot.press("enter")
         await pilot.pause()
         sources = [widget.source for widget in app.query(Markdown)]
-        assert any("Deletion blocked" in source for source in sources)
-        assert app._pending_delete_id is None
+        assert any("confirm-delete" in source for source in sources)
+        assert app._pending_delete_id == "env-1"
 
     store.close()
 
@@ -635,7 +635,7 @@ def bulk_delete_store():
 
 
 @pytest.mark.asyncio
-async def test_bulk_delete_requires_confirmation_and_only_uses_safe_snapshot():
+async def test_bulk_delete_requires_confirmation_and_includes_untracked_snapshot():
     gateway = BulkDeleteGateway()
     store = bulk_delete_store()
     app = ConsoleApp(gateway, store, agent_id="test")
@@ -644,21 +644,21 @@ async def test_bulk_delete_requires_confirmation_and_only_uses_safe_snapshot():
         await app._handle_command("/delete-all-env")
         assert not gateway.deleted
         token, candidates = app._pending_delete_all
-        assert candidates == ("env-1",)
+        assert candidates == ("env-1", "untracked-env")
         app._environment_id = "env-1"
         app._conversation = store.latest_conversation()
         await app._handle_command(f"/confirm-delete-all {token}")
-        assert gateway.deleted == ["env-1"]
+        assert gateway.deleted == ["env-1", "untracked-env"]
         assert app._environment_id is None
         assert app._conversation is None
         await app._handle_command(f"/confirm-delete-all {token}")
-        assert gateway.deleted == ["env-1"]
+        assert gateway.deleted == ["env-1", "untracked-env"]
     store.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["in_progress", "requires_continuation", "unknown"])
-async def test_bulk_delete_rechecks_status_at_confirmation(status):
+async def test_bulk_delete_ignores_interaction_status_after_explicit_confirmation(status):
     gateway = BulkDeleteGateway()
     store = bulk_delete_store()
     app = ConsoleApp(gateway, store, agent_id="test")
@@ -668,12 +668,12 @@ async def test_bulk_delete_rechecks_status_at_confirmation(status):
         token, _ = app._pending_delete_all
         gateway.remote_status = status
         await app._handle_command(f"/confirm-delete-all {token}")
-        assert not gateway.deleted
+        assert gateway.deleted == ["env-1", "untracked-env"]
     store.close()
 
 
 @pytest.mark.asyncio
-async def test_bulk_delete_wrong_token_busy_guard_and_partial_failure():
+async def test_bulk_delete_wrong_token_allows_busy_and_handles_failure():
     gateway = BulkDeleteGateway()
     store = bulk_delete_store()
     app = ConsoleApp(gateway, store, agent_id="test")
@@ -685,9 +685,7 @@ async def test_bulk_delete_wrong_token_busy_guard_and_partial_failure():
         assert app._pending_delete_all is None
         app._busy = True
         await app._handle_command("/delete-all-env")
-        assert app._pending_delete_all is None
-        app._busy = False
-        await app._handle_command("/delete-all-env")
+        assert app._pending_delete_all is not None
         token, _ = app._pending_delete_all
         gateway.fail = True
         await app._handle_command(f"/confirm-delete-all {token}")
