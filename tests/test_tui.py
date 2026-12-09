@@ -570,3 +570,36 @@ async def test_wheel_scroll_and_stream_updates_preserve_history_position():
         await pilot.pause()
         assert transcript.scroll_y < reading_position
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_ctrl_p_opens_palette_from_input_and_during_active_stream():
+    from textual.command import CommandPalette
+
+    gateway = PausedStreamGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+    try:
+        async with app.run_test(size=(100, 35)) as pilot:
+            await pilot.click("#prompt")
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "draft message"
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            assert isinstance(app.screen, CommandPalette)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert prompt.value == "draft message"
+            assert not gateway.create_calls
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert app._busy
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            assert isinstance(app.screen, CommandPalette)
+            await pilot.press("escape")
+            gateway.release.set()
+            await app.workers.wait_for_complete()
+    finally:
+        gateway.release.set()
+        store.close()

@@ -7,6 +7,7 @@ from typing import Any
 
 from textual import events
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import Footer, Header, Input, Markdown, Static
 
@@ -49,6 +50,7 @@ class ConsoleApp(App[None]):
     #prompt { height: 3; margin: 0 1; }
     """
     BINDINGS = [
+        Binding("ctrl+p", "command_palette", "Commands", priority=True),
         ("ctrl+c", "interrupt", "Cancel turn / quit"),
         ("ctrl+q", "quit", "Quit"),
         ("pageup", "history_up", "History up"),

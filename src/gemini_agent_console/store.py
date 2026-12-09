@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
+from typing import Any
 
 from .models import is_terminal_status
 
@@ -37,10 +40,22 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
+def _serialized(method):
+    """Keep each operation atomic on the shared SQLite connection across workers."""
+
+    @wraps(method)
+    def locked(self, *args: Any, **kwargs: Any):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class SQLiteStore:
     """Local index of remote IDs and statuses only; never stores prompts or outputs."""
 
     def __init__(self, database: Path | str) -> None:
+        self._lock = threading.RLock()
         self.database = str(database)
         if self.database != ":memory:":
             path = Path(self.database).expanduser()
@@ -59,6 +74,7 @@ class SQLiteStore:
             except OSError:
                 pass
 
+    @_serialized
     def _initialize(self) -> None:
         with self._connection:
             self._connection.executescript(
@@ -90,6 +106,7 @@ class SQLiteStore:
                 """
             )
 
+    @_serialized
     def create_conversation(
         self,
         *,
@@ -111,6 +128,7 @@ class SQLiteStore:
         assert record is not None
         return record
 
+    @_serialized
     def begin_interaction(self, conversation_id: str, previous_id: str | None) -> str:
         if self.get_conversation(conversation_id) is None:
             raise KeyError(f"Unknown conversation {conversation_id}")
@@ -144,6 +162,7 @@ class SQLiteStore:
             )
         return local_id
 
+    @_serialized
     def attach_remote_interaction(
         self,
         local_id: str,
@@ -173,6 +192,7 @@ class SQLiteStore:
                 (environment_id, remote_id, status, timestamp, row["conversation_id"]),
             )
 
+    @_serialized
     def set_interaction_status(self, local_id: str, status: str) -> None:
         timestamp = _now()
         completed_at = timestamp if is_terminal_status(status) else None
@@ -192,27 +212,32 @@ class SQLiteStore:
                 (status, timestamp, row["conversation_id"]),
             )
 
+    @_serialized
     def mark_outcome_unknown(self, local_id: str) -> None:
         self.set_interaction_status(local_id, "outcome_unknown")
 
+    @_serialized
     def get_conversation(self, conversation_id: str) -> ConversationRecord | None:
         row = self._connection.execute(
             "SELECT * FROM conversations WHERE conversation_id = ?", (conversation_id,)
         ).fetchone()
         return _conversation_from_row(row) if row else None
 
+    @_serialized
     def latest_conversation(self) -> ConversationRecord | None:
         row = self._connection.execute(
             "SELECT * FROM conversations ORDER BY updated_at DESC LIMIT 1"
         ).fetchone()
         return _conversation_from_row(row) if row else None
 
+    @_serialized
     def list_conversations(self) -> list[ConversationRecord]:
         rows = self._connection.execute(
             "SELECT * FROM conversations ORDER BY updated_at DESC"
         ).fetchall()
         return [_conversation_from_row(row) for row in rows]
 
+    @_serialized
     def latest_interaction(self, conversation_id: str) -> InteractionRecord | None:
         row = self._connection.execute(
             """SELECT * FROM interactions WHERE conversation_id = ?
@@ -231,6 +256,7 @@ class SQLiteStore:
             completed_at=row["completed_at"],
         )
 
+    @_serialized
     def close(self) -> None:
         self._connection.close()
 
