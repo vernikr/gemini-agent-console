@@ -1,0 +1,640 @@
+from __future__ import annotations
+
+import asyncio
+import shlex
+from collections.abc import Iterator
+from typing import Any
+
+from textual.app import App, ComposeResult
+from textual.containers import VerticalScroll
+from textual.widgets import Footer, Header, Input, Markdown, Static
+
+from .formatting import format_bytes
+from .models import EnvironmentSummary, InteractionSnapshot, StreamEvent, is_terminal_status
+from .store import ConversationRecord, SQLiteStore
+
+TERMINAL_CREATE_STATUSES = {"completed", "failed", "cancelled", "expired"}
+
+
+def _next_or_end(iterator: Iterator[Any]) -> tuple[bool, Any | None]:
+    try:
+        return True, next(iterator)
+    except StopIteration:
+        return False, None
+
+
+class ConsoleApp(App[None]):
+    TITLE = "Gemini Agent Console"
+    SUB_TITLE = "Managed Agents · Cloud Environments"
+    CSS = """
+    Screen { layout: vertical; }
+    #status { height: 1; padding: 0 1; background: $panel; color: $text; }
+    #transcript { height: 1fr; border: round $accent; padding: 0 1; }
+    #prompt { dock: bottom; margin: 0 1; }
+    """
+    BINDINGS = [
+        ("ctrl+c", "interrupt", "Cancel turn / quit"),
+        ("ctrl+q", "quit", "Quit"),
+    ]
+
+    def __init__(self, gateway: Any, store: SQLiteStore, *, agent_id: str) -> None:
+        super().__init__()
+        self.gateway = gateway
+        self.store = store
+        self.agent_id = agent_id
+        self._conversation: ConversationRecord | None = None
+        self._environment_id: str | None = None
+        self._busy = False
+        self._active_local_id: str | None = None
+        self._active_interaction_id: str | None = None
+        self._active_markdown: Markdown | None = None
+        self._pending_delete_id: str | None = None
+        self._cancel_requested = False
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static("Starting…", id="status")
+        yield VerticalScroll(id="transcript")
+        yield Input(placeholder="Message the cloud agent, or type /help", id="prompt")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        await self._say(
+            "# Gemini Agent Console\n\n"
+            "Agent work and working files stay in Google Cloud. This client does not inspect your "
+            "current folder or upload local files.\n\n"
+            "Type a message to start a new cloud Environment, or use `/help`.\n"
+            "Commands: `/env`, `/use <environment-id>`, `/new`, `/new-chat`, `/continue`, "
+            "`/conversations`, `/cancel`, `/delete-env <id>`."
+        )
+        self._set_status("New cloud Environment · Gemini Managed Agent")
+        latest = self.store.latest_conversation()
+        if latest:
+            self._set_status(
+                f"Ready · last conversation {latest.conversation_id[:8]} · use /continue to resume"
+            )
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        value = event.value.strip()
+        event.input.value = ""
+        if not value:
+            return
+        if value.startswith(("/", ":")):
+            await self._handle_command(value)
+            return
+        await self._start_turn(value)
+
+    async def action_interrupt(self) -> None:
+        if not self._busy:
+            self.exit()
+            return
+        if not self._active_interaction_id:
+            self._set_status(
+                "Waiting for the create response; no remote Interaction ID to cancel yet."
+            )
+            return
+        await self._cancel_active()
+
+    async def _start_turn(self, prompt: str) -> None:
+        if self._busy:
+            await self._say(
+                "A turn is already running. Use Ctrl-C or `/cancel` to request cancellation."
+            )
+            return
+
+        self._busy = True
+        self._cancel_requested = False
+        self._active_local_id = None
+        self._active_interaction_id = None
+        self._active_markdown = None
+        await self._say(f"**You**\n\n{_escape_markdown(prompt)}")
+        await self._begin_agent_message()
+        self._set_status("Creating a background Interaction…")
+
+        try:
+            conversation = self._conversation
+            if conversation is None:
+                conversation = await asyncio.to_thread(
+                    self.store.create_conversation,
+                    agent_id=self.agent_id,
+                    environment_id=self._environment_id,
+                )
+                self._conversation = conversation
+
+            previous_id = conversation.latest_interaction_id
+            if previous_id and conversation.status != "completed":
+                raise RuntimeError(
+                    "Only a completed Interaction can be used as previous_interaction_id. "
+                    "Wait for completion or start `/new-chat` in the same Environment."
+                )
+            local_id = await asyncio.to_thread(
+                self.store.begin_interaction,
+                conversation.conversation_id,
+                previous_id,
+            )
+            self._active_local_id = local_id
+
+            try:
+                snapshot = await asyncio.to_thread(
+                    self.gateway.create_interaction,
+                    prompt=prompt,
+                    environment_id=conversation.environment_id,
+                    previous_interaction_id=previous_id,
+                )
+            except Exception as exc:
+                await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
+                await self._append_agent_text(
+                    "\n\n> The create request did not return a confirmed result. "
+                    "It was **not** retried automatically. Check Gemini activity before trying "
+                    f"again. ({type(exc).__name__})"
+                )
+                self._set_status("Create outcome unknown · automatic retry disabled")
+                return
+
+            self._active_interaction_id = snapshot.interaction_id
+            if not snapshot.environment_id and not conversation.environment_id:
+                try:
+                    refreshed = await asyncio.to_thread(
+                        self.gateway.get_interaction, snapshot.interaction_id
+                    )
+                    if refreshed.environment_id:
+                        snapshot = refreshed
+                except Exception:
+                    pass
+
+            await asyncio.to_thread(
+                self.store.attach_remote_interaction,
+                local_id,
+                remote_id=snapshot.interaction_id,
+                environment_id=snapshot.environment_id or conversation.environment_id,
+                status=snapshot.status,
+            )
+            self._conversation = await asyncio.to_thread(
+                self.store.get_conversation, conversation.conversation_id
+            )
+            if snapshot.environment_id:
+                self._environment_id = snapshot.environment_id
+
+            if snapshot.status in TERMINAL_CREATE_STATUSES:
+                await self._finish_from_snapshot(local_id, snapshot)
+                return
+
+            self._set_status(f"Running · {snapshot.interaction_id}")
+            stream = await asyncio.to_thread(
+                self.gateway.stream_interaction, snapshot.interaction_id
+            )
+            await self._consume_stream(stream, local_id, snapshot.interaction_id)
+        except RuntimeError as exc:
+            await self._handle_turn_error(exc)
+        except Exception as exc:
+            await self._handle_turn_error(exc)
+        finally:
+            self._busy = False
+            self._active_local_id = None
+            self._active_interaction_id = None
+            self._active_markdown = None
+            self._cancel_requested = False
+            if self._conversation:
+                refreshed = await asyncio.to_thread(
+                    self.store.get_conversation, self._conversation.conversation_id
+                )
+                if refreshed:
+                    self._conversation = refreshed
+
+    async def _consume_stream(
+        self,
+        stream: Iterator[StreamEvent],
+        local_id: str,
+        interaction_id: str,
+    ) -> None:
+        terminal_status: str | None = None
+        while True:
+            has_event, event = await asyncio.to_thread(_next_or_end, stream)
+            if not has_event:
+                break
+            if not isinstance(event, StreamEvent):
+                continue
+            if event.event_type == "step.start":
+                if event.step_type == "thought":
+                    self._set_status("Agent is working…")
+                elif event.step_type:
+                    self._set_status(f"Agent step · {event.step_type}")
+            elif event.event_type == "interaction.status_update" and event.status:
+                self._set_status(f"Interaction · {event.status}")
+                if is_terminal_status(event.status):
+                    terminal_status = event.status
+            elif event.event_type == "interaction.completed":
+                terminal_status = event.status or "completed"
+            elif event.event_type in {"interaction.failed", "interaction.cancelled"}:
+                terminal_status = event.status or event.event_type.rsplit(".", 1)[-1]
+
+            if event.text:
+                await self._append_agent_text(event.text)
+            if terminal_status:
+                break
+
+        try:
+            snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
+            status = snapshot.status or "unknown"
+            if not is_terminal_status(status) and is_terminal_status(terminal_status):
+                status = terminal_status or status
+            await asyncio.to_thread(self.store.set_interaction_status, local_id, status)
+            if not self._has_streamed_output() and snapshot.output_text:
+                await self._append_agent_text(snapshot.output_text)
+            if snapshot.errors:
+                details = "\n".join(
+                    f"- `{e.code}`: {_escape_markdown(e.message)}" for e in snapshot.errors
+                )
+                await self._append_agent_text(f"\n\n**Interaction errors**\n\n{details}")
+            if is_terminal_status(status):
+                self._set_status(f"Finished · {status}")
+            else:
+                self._set_status(
+                    f"Stream ended · remote status is {status}; wait before starting another turn"
+                )
+        except Exception as exc:
+            if terminal_status:
+                await asyncio.to_thread(
+                    self.store.set_interaction_status, local_id, terminal_status
+                )
+                self._set_status(f"Stream ended · terminal status: {terminal_status}")
+            else:
+                await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
+                self._set_status(
+                    f"Stream disconnected ({type(exc).__name__}) · "
+                    "status not confirmed; no new turn sent"
+                )
+                await self._append_agent_text(
+                    "\n\n> The stream ended before a terminal status was confirmed. "
+                    "The remote Interaction may still be running; do not start another turn yet."
+                )
+
+    async def _finish_from_snapshot(self, local_id: str, snapshot: InteractionSnapshot) -> None:
+        await asyncio.to_thread(self.store.set_interaction_status, local_id, snapshot.status)
+        if snapshot.output_text:
+            await self._append_agent_text(snapshot.output_text)
+        if snapshot.errors:
+            details = "\n".join(
+                f"- `{e.code}`: {_escape_markdown(e.message)}" for e in snapshot.errors
+            )
+            await self._append_agent_text(f"\n\n**Interaction errors**\n\n{details}")
+        self._set_status(f"Finished · {snapshot.status}")
+
+    async def _handle_turn_error(self, exc: Exception) -> None:
+        local_id = self._active_local_id
+        interaction_id = self._active_interaction_id
+        reconciled_status: str | None = None
+        if local_id:
+            if interaction_id:
+                try:
+                    snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
+                except Exception:
+                    snapshot = None
+                if snapshot and is_terminal_status(snapshot.status):
+                    reconciled_status = snapshot.status
+                    await asyncio.to_thread(
+                        self.store.set_interaction_status, local_id, snapshot.status
+                    )
+                    if snapshot.output_text and not self._has_streamed_output():
+                        await self._append_agent_text(snapshot.output_text)
+                else:
+                    await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
+            else:
+                await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
+
+        await self._append_agent_text(
+            f"\\n\\n> Client error: `{type(exc).__name__}`. "
+            "The prompt was not automatically resent. Check the remote Interaction status "
+            "before trying again."
+        )
+        if reconciled_status:
+            self._set_status(f"Remote status reconciled · {reconciled_status}")
+        else:
+            self._set_status("Client error · remote outcome requires reconciliation")
+
+    async def _cancel_active(self) -> None:
+        interaction_id = self._active_interaction_id
+        local_id = self._active_local_id
+        if not interaction_id or not local_id:
+            self._set_status("No confirmed remote Interaction ID to cancel.")
+            return
+        if self._cancel_requested:
+            return
+        self._cancel_requested = True
+        self._set_status("Sending remote cancellation…")
+        try:
+            await asyncio.to_thread(self.gateway.cancel_interaction, interaction_id)
+        except Exception as exc:
+            self._set_status(
+                f"Cancel request failed ({type(exc).__name__}); checking remote status…"
+            )
+
+        for attempt in range(90):
+            try:
+                snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
+            except Exception as exc:
+                self._set_status(
+                    f"Cannot confirm cancel yet ({type(exc).__name__}); still checking…"
+                )
+                await asyncio.sleep(1)
+                continue
+            if is_terminal_status(snapshot.status):
+                await asyncio.to_thread(
+                    self.store.set_interaction_status, local_id, snapshot.status
+                )
+                self._set_status(f"Remote terminal status confirmed · {snapshot.status}")
+                if snapshot.output_text and not self._has_streamed_output():
+                    await self._append_agent_text(snapshot.output_text)
+                return
+            self._set_status(
+                f"Remote status: {snapshot.status} · waiting for terminal status ({attempt + 1}/90)"
+            )
+            await asyncio.sleep(1)
+
+        self._set_status(
+            "Cancellation not confirmed yet · the cloud Interaction may still be running"
+        )
+        await self._append_agent_text(
+            "\n\n> Remote cancellation was requested, but no terminal status arrived "
+            "within 90 seconds. Wait for `/continue` recovery before starting another turn."
+        )
+
+    async def _handle_command(self, raw: str) -> None:
+        try:
+            parts = shlex.split(raw[1:])
+        except ValueError as exc:
+            await self._say(f"Command syntax error: {_escape_markdown(str(exc))}")
+            return
+        if not parts:
+            await self._show_help()
+            return
+        command, *args = parts
+        command = command.casefold().replace("_", "-")
+        if self._busy and command not in {"help", "h", "?", "cancel"}:
+            await self._say(
+                "Wait for the active turn or cancel it before changing the selected Environment."
+            )
+            return
+
+        if command in {"help", "h", "?"}:
+            await self._show_help()
+        elif command in {"env", "environments"}:
+            if args and args[0] == "use" and len(args) == 2:
+                await self._use_environment(args[1])
+            else:
+                await self._list_environments()
+        elif command == "use" and len(args) == 1:
+            await self._use_environment(args[0])
+        elif command == "new":
+            self._conversation = None
+            self._environment_id = None
+            await self._say("Next message will start a new remote Environment and conversation.")
+            self._set_status("New cloud Environment")
+        elif command in {"new-chat", "newchat"}:
+            env_id = self._environment_id or (
+                self._conversation.environment_id if self._conversation else None
+            )
+            if not env_id:
+                await self._say("Choose an Environment with `/use <id>` first, or use `/new`.")
+                return
+            self._environment_id = env_id
+            self._conversation = None
+            await self._say(
+                f"Next message starts a fresh conversation in Environment "
+                f"`{_escape_markdown(env_id)}`. "
+                "Cloud files are shared; previous chat history is not chained."
+            )
+            self._set_status(f"New conversation · Environment {env_id}")
+        elif command in {"continue", "resume"}:
+            await self._continue_conversation(args[0] if args else None)
+        elif command in {"conversations", "chats"}:
+            await self._list_conversations()
+        elif command == "delete-env" and len(args) == 1:
+            await self._request_environment_delete(args[0])
+        elif command == "confirm-delete" and len(args) == 1:
+            await self._confirm_environment_delete(args[0])
+        elif command == "cancel":
+            await self._cancel_active()
+        else:
+            await self._say("Unknown command. Type `/help` for commands.")
+
+    async def _list_environments(self) -> None:
+        self._set_status("Loading Environments…")
+        try:
+            environments = await asyncio.to_thread(self.gateway.list_environments)
+        except Exception as exc:
+            self._set_status("Environment list failed")
+            await self._say(f"Could not list Environments (`{type(exc).__name__}`).")
+            return
+        await self._say(_environment_table(environments))
+        self._set_status(f"{len(environments)} Environment(s) · API-reported file metadata")
+
+    async def _use_environment(self, environment_id: str) -> None:
+        self._set_status(f"Checking Environment {environment_id}…")
+        try:
+            environment = await asyncio.to_thread(self.gateway.get_environment, environment_id)
+        except Exception as exc:
+            self._set_status("Environment lookup failed")
+            await self._say(
+                f"Could not load Environment `{_escape_markdown(environment_id)}` "
+                f"(`{type(exc).__name__}`)."
+            )
+            return
+        self._environment_id = environment.environment_id
+        self._conversation = None
+        await self._say(
+            f"Selected Environment `{_escape_markdown(environment.environment_id)}` "
+            f"({environment.status}, {format_bytes(environment.size_bytes)}, "
+            f"{_format_count(environment.file_count, 'file')}). Use `/new-chat` to start a fresh "
+            "conversation there, or `/continue <conversation-id>` to resume a saved one."
+        )
+        self._set_status(f"Environment {environment.environment_id} selected")
+
+    async def _continue_conversation(self, conversation_id: str | None) -> None:
+        if conversation_id:
+            conversation = await asyncio.to_thread(self.store.get_conversation, conversation_id)
+        else:
+            conversation = await asyncio.to_thread(self.store.latest_conversation)
+        if not conversation:
+            await self._say(
+                "No saved local conversation pointer found. Use `/new` or `/use <environment-id>`."
+            )
+            return
+        if not conversation.environment_id:
+            await self._say(
+                "This saved conversation has no Environment ID. It cannot be continued safely; "
+                "inspect the Gemini activity page before creating another turn."
+            )
+            return
+        if not conversation.latest_interaction_id:
+            await self._say(
+                "This conversation has no confirmed remote Interaction to continue from."
+            )
+            return
+        if conversation.status != "completed":
+            await self._say(
+                f"Conversation `{conversation.conversation_id}` is `{conversation.status}`. "
+                "Only a completed Interaction may be used to continue a conversation. "
+                "Recovery/reattach for unfinished runs is not implemented in this first increment."
+            )
+            return
+        self._conversation = conversation
+        self._environment_id = conversation.environment_id
+        await self._say(
+            f"Continuing conversation `{conversation.conversation_id}` in Environment "
+            f"`{conversation.environment_id}` from Interaction "
+            f"`{conversation.latest_interaction_id}`."
+        )
+        self._set_status(f"Conversation {conversation.conversation_id[:8]} · continue")
+
+    async def _list_conversations(self) -> None:
+        conversations = await asyncio.to_thread(self.store.list_conversations)
+        if not conversations:
+            await self._say("No local conversation pointers yet.")
+            return
+        lines = [
+            "| Conversation ID | Environment | Last Interaction | Status |",
+            "|---|---|---|---|",
+        ]
+        for conversation in conversations:
+            lines.append(
+                "| `{}...` | `{}` | `{}...` | {} |".format(
+                    conversation.conversation_id[:8],
+                    conversation.environment_id or "—",
+                    (conversation.latest_interaction_id or "—")[:8],
+                    conversation.status,
+                )
+            )
+        await self._say("\n".join(lines) + "\n\nUse `/continue <full-conversation-id>` to resume.")
+
+    async def _request_environment_delete(self, environment_id: str) -> None:
+        self._set_status(f"Checking Environment {environment_id} before deletion…")
+        try:
+            environment = await asyncio.to_thread(self.gateway.get_environment, environment_id)
+        except Exception as exc:
+            self._set_status("Environment lookup failed")
+            await self._say(
+                f"Could not load Environment (`{type(exc).__name__}`); nothing was deleted."
+            )
+            return
+        matching = [
+            item
+            for item in await asyncio.to_thread(self.store.list_conversations)
+            if item.environment_id == environment.environment_id
+            and item.status in {"creating", "in_progress", "requires_action", "outcome_unknown"}
+        ]
+        if matching:
+            await self._say(
+                "Deletion blocked: local metadata shows an unresolved Interaction in this "
+                "Environment. Cancel or reconcile that run before deleting the Environment."
+            )
+            self._set_status("Delete blocked by unresolved Interaction")
+            return
+        confirmation = environment.environment_id[-6:]
+        self._pending_delete_id = environment.environment_id
+        await self._say(
+            f"Delete Environment `{_escape_markdown(environment.environment_id)}`? "
+            f"API-reported files: {format_bytes(environment.size_bytes)}, "
+            f"{_format_count(environment.file_count, 'file')}.\n\n"
+            f"This is destructive and cannot be undone. "
+            f"Type `/confirm-delete {confirmation}` to confirm."
+        )
+        self._set_status("Deletion pending explicit confirmation")
+
+    async def _confirm_environment_delete(self, confirmation: str) -> None:
+        environment_id = self._pending_delete_id
+        if not environment_id or confirmation != environment_id[-6:]:
+            await self._say(
+                "Confirmation did not match a pending delete request. Nothing was deleted."
+            )
+            return
+        self._pending_delete_id = None
+        self._set_status(f"Deleting Environment {environment_id}…")
+        try:
+            await asyncio.to_thread(self.gateway.delete_environment, environment_id)
+        except Exception as exc:
+            self._set_status("Environment deletion failed")
+            await self._say(f"Environment delete failed (`{type(exc).__name__}`).")
+            return
+        if self._environment_id == environment_id:
+            self._environment_id = None
+        if self._conversation and self._conversation.environment_id == environment_id:
+            self._conversation = None
+        await self._say(f"Environment `{_escape_markdown(environment_id)}` deleted.")
+        self._set_status("Environment deleted")
+
+    async def _show_help(self) -> None:
+        await self._say(
+            "## Commands\n\n"
+            "- `/env` — list cloud Environments with API-reported size and file count.\n"
+            "- `/use <environment-id>` — select an existing Environment.\n"
+            "- `/new` — next message creates a new Environment and conversation.\n"
+            "- `/new-chat` — next message creates a fresh conversation in the selected "
+            "Environment.\n"
+            "- `/continue [conversation-id]` — continue the latest or selected saved "
+            "conversation.\n"
+            "- `/conversations` — list locally saved IDs/statuses (no prompts or outputs).\n"
+            "- `/delete-env <id>` — inspect then request deletion; confirm with the shown token.\n"
+            "- `/cancel` or **Ctrl-C** — request remote cancellation and wait for "
+            "terminal status.\n"
+            "- **Ctrl-Q** — quit the TUI.\n\n"
+            "A new prompt is never automatically resent after an ambiguous create request."
+        )
+
+    async def _begin_agent_message(self) -> None:
+        self._active_markdown = Markdown("**Gemini Agent**\n\n…")
+        await self.query_one("#transcript", VerticalScroll).mount(self._active_markdown)
+        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+
+    async def _append_agent_text(self, text: str) -> None:
+        if self._active_markdown is None:
+            await self._say(text)
+            return
+        await self._active_markdown.append(text)
+        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+
+    def _has_streamed_output(self) -> bool:
+        return bool(
+            self._active_markdown
+            and self._active_markdown.source.strip()
+            not in {"", "**Gemini Agent**", "**Gemini Agent**\n\n…"}
+        )
+
+    async def _say(self, markdown: str) -> None:
+        widget = Markdown(markdown)
+        await self.query_one("#transcript", VerticalScroll).mount(widget)
+        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+
+    def _set_status(self, message: str) -> None:
+        if self.is_running:
+            self.query_one("#status", Static).update(message)
+
+
+def _environment_table(environments: list[EnvironmentSummary]) -> str:
+    if not environments:
+        return "No Environments returned by Gemini."
+    lines = [
+        "| Environment ID | Status | Files | API-reported size | Last accessed |",
+        "|---|---|---:|---:|---|",
+    ]
+    for environment in environments:
+        last_accessed = environment.last_accessed or "—"
+        lines.append(
+            f"| `{_escape_markdown(environment.environment_id)}` | {environment.status} | "
+            f"{_format_count(environment.file_count, 'file')} | "
+            f"{format_bytes(environment.size_bytes)} | {_escape_markdown(last_accessed)} |"
+        )
+    return "\n".join(lines)
+
+
+def _format_count(value: int | None, singular: str) -> str:
+    if value is None:
+        return "—"
+    noun = singular if value == 1 else f"{singular}s"
+    return f"{value} {noun}"
+
+
+def _escape_markdown(value: str) -> str:
+    # Keep user-provided prompts and API metadata as text rather than Markdown controls.
+    special = set(r"\\`*_{}[]()#+-.!>|~")
+    return "".join(f"\\{character}" if character in special else character for character in value)

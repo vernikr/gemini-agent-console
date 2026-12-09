@@ -1,0 +1,41 @@
+# Gemini Agent Console
+
+An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
+
+> **Status:** first implementation increment is in place. The SDK surface was checked with `google-genai 3.8.0` on Python 3.15.2, and the mocked test suite passes; no live Gemini API call has been made. Reattachment of an unfinished Interaction after app restart is still pending.
+
+## Principles
+
+- Fixed Gemini Developer API (`v1beta`) and the official `google-genai` SDK; no provider/model switcher or local model.
+- No project-folder picker, `cwd` upload, local filesystem scan, attachments, shell, or Git integration.
+- Local SQLite stores only conversation/environment/Interaction identifiers and statuses. It never stores prompts, responses, or cloud working files.
+- `Ctrl-C` during an active turn requests remote cancellation; closing the terminal alone is not treated as cancellation.
+- An ambiguous create request is never automatically resubmitted.
+
+## Requirements
+
+- Python 3.15.x
+- [`uv`](https://docs.astral.sh/uv/)
+- A Gemini API key, supplied as `GEMINI_API_KEY` or available in macOS Keychain under service `ma-orchestrator`, account `GEMINI_API_KEY`.
+
+## Run
+
+```sh
+uv tool install .
+gma
+```
+
+Or from a checkout:
+
+```sh
+uv sync --extra dev
+uv run gma
+```
+
+TUI commands: `/env`, `/use <environment-id>`, `/new`, `/new-chat`, `/continue [conversation-id]`, `/conversations`, `/delete-env <id>`, `/cancel`. `Ctrl-C` requests remote cancellation while a turn is active; `Ctrl-Q` exits. Deletion requires a second confirmation command.
+
+To use a different Keychain service name, set `GMA_KEYCHAIN_SERVICE`. For local testing, `GEMINI_API_KEY` takes precedence over Keychain. Never commit keys or `.env` files.
+
+## Current scope
+
+The first increment provides the API adapter, streamed chat UI, local ID/status index, Environment list/use/delete, chaining from a completed Interaction, and cancellation with status confirmation. Recovery/reattachment for a still-running Interaction after restarting the app is the next hardening item. Python 3.15 is the required runtime; the project targets 3.15.x, not 3.13. CI has no live Gemini calls.

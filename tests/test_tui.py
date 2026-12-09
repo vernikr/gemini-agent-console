@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import pytest
+from textual.widgets import Input, Markdown
+
+from gemini_agent_console.models import EnvironmentSummary, InteractionSnapshot, StreamEvent
+from gemini_agent_console.store import SQLiteStore
+from gemini_agent_console.tui import ConsoleApp
+
+
+class FakeGateway:
+    def __init__(self) -> None:
+        self.create_calls = []
+        self.stream_calls = []
+
+    def create_interaction(self, **kwargs):
+        self.create_calls.append(kwargs)
+        return InteractionSnapshot(
+            interaction_id="int-1",
+            environment_id=kwargs.get("environment_id") or "env-1",
+            status="in_progress",
+        )
+
+    def stream_interaction(self, interaction_id):
+        self.stream_calls.append(interaction_id)
+        return iter(
+            [
+                StreamEvent(event_type="step.delta", delta_type="text", text="Cloud response"),
+                StreamEvent(
+                    event_type="interaction.completed",
+                    interaction_id=interaction_id,
+                    status="completed",
+                ),
+            ]
+        )
+
+    def get_interaction(self, interaction_id):
+        return InteractionSnapshot(
+            interaction_id=interaction_id,
+            environment_id="env-1",
+            status="completed",
+            output_text="Cloud response",
+        )
+
+    def cancel_interaction(self, interaction_id):
+        return InteractionSnapshot(interaction_id, "env-1", "cancelled")
+
+    def list_environments(self):
+        return [EnvironmentSummary("env-1", "active", 2048, 2)]
+
+    def get_environment(self, environment_id):
+        return EnvironmentSummary(environment_id, "active", 2048, 2)
+
+    def delete_environment(self, environment_id):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_tui_mounts_with_cloud_only_notice_and_help_command() -> None:
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("does not inspect your current folder" in source for source in sources)
+
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = "/help"
+        await pilot.press("enter")
+        await pilot.pause()
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("/new-chat" in source and "/cancel" in source for source in sources)
+        assert gateway.create_calls == []
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_tui_sends_prompt_and_streams_without_persisting_text() -> None:
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = "Please do cloud work"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        conversation = store.latest_conversation()
+        assert conversation is not None
+        assert conversation.status == "completed"
+        assert conversation.environment_id == "env-1"
+        assert conversation.latest_interaction_id == "int-1"
+        assert gateway.create_calls[0]["prompt"] == "Please do cloud work"
+        assert gateway.stream_calls == ["int-1"]
+        database_dump = "\n".join(store._connection.iterdump())
+        assert "Please do cloud work" not in database_dump
+        assert "Cloud response" not in database_dump
+    store.close()
