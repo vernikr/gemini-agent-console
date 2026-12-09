@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** **46 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** **48 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -57,13 +57,13 @@ Ctrl-P opens the command palette even when the message input has focus or a turn
 ## Bulk Environment deletion
 
 Use `/delete-all-env` to preview ALL API-listed Environments. After entering the
-shown `/confirm-delete-all <token>`, the client requests deletion of every Environment
+`y` followed by Enter, the client requests deletion of every Environment
 in that fixed snapshot, including active, untracked, and unresolved ones. There are
 no client-side Interaction-status checks or active-turn blocks for deletion. The same
 policy applies to single-Environment deletion after confirmation. Running work and
 cloud files may be permanently lost. The server may still reject a deletion; errors
 are reported and the batch continues, without automatic retries. Newly created
-Environments are not added to an already confirmed snapshot. Tokens are single-use.
+Environments are not added to an already confirmed snapshot. Confirmations are single-use; `n` cancels. Any other input cancels the pending confirmation.
 
 The message input is focused on startup. On macOS, application copy uses `pbcopy`
 instead of OSC 52 (unsupported by Apple Terminal). If a terminal forwards Cmd-V,
@@ -71,3 +71,10 @@ the input explicitly reads `pbpaste`; otherwise Terminal's native Paste event is
 accepted by the focused input. Clipboard content is not persisted or automatically
 submitted. Cmd-C copies selected text, not the whole conversation. Ctrl-C remains
 remote cancellation. Terminal-level key mappings can still intercept Cmd shortcuts.
+
+On macOS, selecting transcript text automatically copies it to the system clipboard
+after a short debounce. This handles Terminal.app consuming Cmd-C without forwarding
+a key event to Textual. F6 explicitly copies the current selection as a fallback.
+Both single and bulk deletion now ask for `y` + Enter (or `n` to cancel), with no
+random token to copy. Clipboard writes happen only for selected text, never the
+entire transcript.

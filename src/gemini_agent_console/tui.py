@@ -80,6 +80,7 @@ class ConsoleApp(App[None]):
     BINDINGS = [
         Binding("ctrl+p", "command_palette", "Commands", priority=True),
         Binding("super+c", "copy_selection", "Copy", show=False, priority=True),
+        Binding("f6", "copy_selection", "Copy selection", priority=True),
         ("ctrl+c", "interrupt", "Cancel turn / quit"),
         ("ctrl+q", "quit", "Quit"),
         ("pageup", "history_up", "History up"),
@@ -101,6 +102,7 @@ class ConsoleApp(App[None]):
         self._pending_delete_id: str | None = None
         self._pending_delete_all: tuple[str, tuple[str, ...]] | None = None
         self._cancel_requested = False
+        self._selection_copy_timer = None
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -110,6 +112,7 @@ class ConsoleApp(App[None]):
         yield Footer()
 
     async def on_mount(self) -> None:
+        self.watch(self.screen, "selections", self._selection_changed, init=False)
         await self._say(
             "# Gemini Agent Console\n\n"
             "Agent work and working files stay in Google Cloud. This client does not inspect your "
@@ -143,6 +146,20 @@ class ConsoleApp(App[None]):
             return
         self._clipboard = text
 
+    def _selection_changed(self) -> None:
+        # Terminal.app may consume Cmd-C before it reaches the TUI. Copy the
+        # application selection after it settles, without reading the clipboard.
+        if sys.platform != "darwin":
+            return
+        if self._selection_copy_timer is not None:
+            self._selection_copy_timer.stop()
+        self._selection_copy_timer = self.set_timer(0.15, self._copy_history_selection)
+
+    def _copy_history_selection(self) -> None:
+        selected = self.screen.get_selected_text()
+        if selected:
+            self.copy_to_clipboard(selected)
+
     def action_copy_selection(self) -> None:
         selected = self.screen.get_selected_text()
         if not selected and isinstance(self.focused, Input):
@@ -155,6 +172,20 @@ class ConsoleApp(App[None]):
         event.input.value = ""
         if not value:
             return
+        if self._pending_delete_all is not None or self._pending_delete_id is not None:
+            if value.casefold() in {"y", "n"}:
+                if value.casefold() == "n":
+                    self._pending_delete_all = None
+                    self._pending_delete_id = None
+                    await self._say("Deletion cancelled.")
+                elif self._pending_delete_all is not None:
+                    await self._confirm_all_environments_delete(self._pending_delete_all[0])
+                elif self._pending_delete_id is not None:
+                    await self._confirm_environment_delete(self._pending_delete_id[-6:])
+                return
+            # Any other input cancels pending confirmation; it is handled normally.
+            self._pending_delete_all = None
+            self._pending_delete_id = None
         if value.startswith(("/", ":")):
             await self._handle_command(value)
             return
@@ -755,7 +786,7 @@ class ConsoleApp(App[None]):
         self._pending_delete_all = (token, tuple(candidates))
         await self._say(
             "This permanently deletes cloud files in ALL listed Environments. "
-            f"Type `/confirm-delete-all {token}` to confirm this exact list. "
+            "Type `y` and press Enter to confirm, or `n` to cancel. "
             "New Environments will not be included."
         )
 
@@ -795,14 +826,13 @@ class ConsoleApp(App[None]):
                 f"Could not load Environment (`{type(exc).__name__}`); nothing was deleted."
             )
             return
-        confirmation = environment.environment_id[-6:]
         self._pending_delete_id = environment.environment_id
         await self._say(
             f"Delete Environment `{_escape_markdown(environment.environment_id)}`? "
             f"API-reported files: {format_bytes(environment.size_bytes)}, "
             f"{_format_count(environment.file_count, 'file')}.\n\n"
             f"This is destructive and cannot be undone. "
-            f"Type `/confirm-delete {confirmation}` to confirm."
+            "Type `y` and press Enter to confirm, or `n` to cancel."
         )
         self._set_status("Deletion pending explicit confirmation")
 
@@ -840,7 +870,7 @@ class ConsoleApp(App[None]):
             "conversation.\n"
             "- `/conversations` — list locally saved IDs/statuses (no prompts or outputs).\n"
             "- `/delete-all-env` — delete ALL listed Environments after confirmation.\n"
-            "- `/delete-env <id>` — inspect then request deletion; confirm with the shown token.\n"
+            "- `/delete-env <id>` — inspect then request deletion; confirm with `y`.\n"
             "- `/cancel` or **Ctrl-C** — request remote cancellation and wait for "
             "terminal status.\n"
             "- **Ctrl-Q** — quit the TUI.\n\n"

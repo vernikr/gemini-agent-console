@@ -277,7 +277,7 @@ async def test_create_with_requires_continuation_does_not_open_stream() -> None:
         await pilot.press("enter")
         await pilot.pause()
         sources = [widget.source for widget in app.query(Markdown)]
-        assert any("confirm-delete" in source for source in sources)
+        assert any("Type `y`" in source for source in sources)
         assert app._pending_delete_id == "env-1"
 
     store.close()
@@ -313,7 +313,7 @@ async def test_requires_continuation_is_explained_but_deletion_is_user_controlle
         await pilot.press("enter")
         await pilot.pause()
         sources = [widget.source for widget in app.query(Markdown)]
-        assert any("confirm-delete" in source for source in sources)
+        assert any("Type `y`" in source for source in sources)
         assert app._pending_delete_id == "env-1"
 
     store.close()
@@ -745,4 +745,60 @@ async def test_mac_copy_and_paste_use_native_clipboard(monkeypatch):
         assert calls[-1][0] == ["/usr/bin/pbpaste"]
         assert prompt.value == "native paste"
         assert not gateway.create_calls
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_y_confirms_bulk_deletion_without_sending_prompt_and_n_cancels():
+    gateway = BulkDeleteGateway()
+    store = bulk_delete_store()
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", Input)
+        prompt.value = "/delete-all-env"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not gateway.deleted
+        prompt.value = "n"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app._pending_delete_all is None
+        assert not gateway.deleted
+        prompt.value = "/delete-all-env"
+        await pilot.press("enter")
+        await pilot.pause()
+        prompt.value = "y"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert gateway.deleted == ["env-1", "untracked-env"]
+        assert not gateway.create_calls
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_mac_history_selection_auto_copies_to_system_clipboard(monkeypatch):
+    from textual.containers import VerticalScroll
+    from textual.selection import Selection
+    from textual.widgets import Static
+
+    from gemini_agent_console import tui
+
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(FakeGateway(), store, agent_id="test")
+    copied = []
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        monkeypatch.setattr(tui.sys, "platform", "darwin")
+        monkeypatch.setattr(app, "copy_to_clipboard", copied.append)
+        widget = Static("Selected transcript text")
+        await app.query_one("#transcript", VerticalScroll).mount(widget)
+        await pilot.pause()
+        app.screen.selections = {widget: Selection(None, None)}
+        await pilot.pause(0.3)
+        assert copied and "Selected transcript text" in copied[-1]
+        copied.clear()
+        await pilot.press("f6")
+        await pilot.pause()
+        assert copied and "Selected transcript text" in copied[-1]
     store.close()
