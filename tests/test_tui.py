@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import pytest
-from textual.widgets import Input, Markdown
+from textual.widgets import Markdown
 
 from gemini_agent_console.models import EnvironmentSummary, InteractionSnapshot, StreamEvent
 from gemini_agent_console.store import SQLiteStore
 from gemini_agent_console.tui import ConsoleApp
+from gemini_agent_console.tui import PromptInput as Input
 
 
 class FakeGateway:
@@ -716,7 +717,7 @@ async def test_prompt_is_focused_at_start_and_terminal_paste_does_not_submit():
 async def test_mac_copy_and_paste_use_native_clipboard(monkeypatch):
     from types import SimpleNamespace
 
-    from textual.widgets import input as input_module
+    from textual.document._document import Selection
 
     from gemini_agent_console import tui
 
@@ -735,7 +736,7 @@ async def test_mac_copy_and_paste_use_native_clipboard(monkeypatch):
         monkeypatch.setattr(tui.subprocess, "run", fake_run)
         prompt = app.query_one("#prompt", Input)
         prompt.value = "copy this"
-        prompt.selection = input_module.Selection(0, len(prompt.value))
+        prompt.selection = Selection((0, 0), (0, len(prompt.value)))
         await pilot.press("super+c")
         await pilot.pause()
         assert calls[-1][0] == ["/usr/bin/pbcopy"]
@@ -886,3 +887,88 @@ async def test_global_progress_animates_while_command_waits_and_clears_afterward
     finally:
         gateway.release.set()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_multiline_prompt_grows_wraps_shrinks_and_keeps_history_visible():
+    from textual.containers import VerticalScroll
+
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", Input)
+        assert prompt.region.height == 3
+        await pilot.press("a", "shift+enter", "b")
+        await pilot.pause()
+        assert prompt.value == "a\nb"
+        assert prompt.region.height == 4
+        assert not gateway.create_calls
+        await pilot.press("up")
+        assert prompt.cursor_location[0] == 0
+        prompt.value = "wrap " * 100
+        await pilot.pause()
+        assert 3 < prompt.region.height <= 10
+        assert app.query_one("#transcript", VerticalScroll).size.height > 0
+        await pilot.resize_terminal(50, 18)
+        await pilot.pause()
+        assert prompt.region.height <= 6
+        prompt.value = "short"
+        await pilot.pause()
+        assert prompt.region.height == 3
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        assert gateway.create_calls[0]["prompt"] == "short"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_use_number_resolves_last_displayed_list_and_rejects_invalid_number():
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(FakeGateway(), store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await app._handle_command("/use 1")
+        assert app._environment_id is None
+        await app._handle_command("/env")
+        assert app._environment_choices == ("env-1",)
+        await app._handle_command("/use 1")
+        assert app._environment_id == "env-1"
+        await app._handle_command("/use 2")
+        assert app._environment_id == "env-1"
+    store.close()
+
+
+def test_compact_environment_timestamps_and_numbered_table():
+    from gemini_agent_console.tui import _compact_time, _environment_table
+
+    assert _compact_time(None) == "—"
+    assert _compact_time("not-a-date") == "—"
+    formatted = _compact_time("2026-12-09T17:37:03.333539+00:00")
+    assert len(formatted) == 14
+    assert ".333539" not in formatted
+    table = _environment_table([EnvironmentSummary("env-1", last_accessed=None)])
+    assert "| 1 | `env\\-1`" in table
+    assert "Last accessed (local)" in table
+
+
+@pytest.mark.asyncio
+async def test_completed_turn_rings_once_but_unconfirmed_status_does_not():
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(FakeGateway(), store, agent_id="test")
+    bells = []
+    app.bell = lambda: bells.append(True)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._notify_turn_finished("unconfirmed", "in_progress")
+        assert not bells
+        app.query_one("#prompt", Input).value = "hello"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        assert len(bells) == 1
+        app._notify_turn_finished("int-1", "completed")
+        assert len(bells) == 1
+    store.close()

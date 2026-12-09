@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from functools import wraps
 from typing import Any
 
@@ -14,7 +15,8 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.widgets import Footer, Header, Input, Markdown, OptionList, Static
+from textual.message import Message
+from textual.widgets import Footer, Header, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from .formatting import format_bytes
@@ -27,7 +29,7 @@ TERMINAL_CREATE_STATUSES = {"completed", "failed", "cancelled", "expired", "inco
 COMMANDS = {
     "/help": "Show commands and shortcuts",
     "/env": "List cloud Environments",
-    "/use": "Select Environment · /use <id>",
+    "/use": "Select Environment · /use <number or id>",
     "/new": "New Environment on the next message",
     "/new-chat": "New chat in the current Environment",
     "/continue": "Resume conversation · /continue [id]",
@@ -78,7 +80,54 @@ def _strip_replayed_prefix(prefix: str, matched: int, incoming: str) -> tuple[st
     return "".join(visible), matched
 
 
-class PromptInput(Input):
+class PromptInput(TextArea):
+    class Submitted(Message):
+        def __init__(self, input_widget, value: str):
+            super().__init__()
+            self.input = input_widget
+            self.value = value
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, text: str) -> None:
+        self.load_text(text)
+
+    @property
+    def cursor_position(self) -> int:
+        row, column = self.cursor_location
+        return sum(len(line) + 1 for line in self.text.split("\n")[:row]) + column
+
+    @cursor_position.setter
+    def cursor_position(self, offset: int) -> None:
+        before = self.text[:offset].split("\n")
+        self.move_cursor((len(before) - 1, len(before[-1])))
+
+    def action_newline(self) -> None:
+        result = self.replace("\n", *self.selection)
+        self.move_cursor(result.end_location)
+
+    def action_submit(self) -> None:
+        self.post_message(self.Submitted(self, self.text))
+
+    def fit_height(self) -> None:
+        # Wrapped-document height accounts for wide Unicode and explicit newlines.
+        available = max(1, self.app.size.height // 3 - 2)
+        self.styles.height = min(max(1, self.wrapped_document.height), available) + 2
+
+    def on_resize(self, event: events.Resize) -> None:
+        self.call_after_refresh(self.fit_height)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        self.call_after_refresh(self.fit_height)
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        event.stop()
+        event.prevent_default()
+        await super()._on_paste(event)
+
     async def action_paste(self) -> None:
         # Terminal.app sends Cmd-V as a Paste event. Other terminals may forward
         # super+v: use the real macOS clipboard instead of Textual's private one.
@@ -95,11 +144,15 @@ class PromptInput(Input):
             except OSError, subprocess.SubprocessError:
                 self.app.notify("Could not read the macOS clipboard", severity="warning")
                 return
-            self.replace(result.stdout, *self.selection)
+            result = self.replace(result.stdout, *self.selection)
+            self.move_cursor(result.end_location)
         else:
             super().action_paste()
 
     BINDINGS = [
+        Binding("enter", "submit", "Send", show=False, priority=True),
+        Binding("shift+enter", "newline", "New line", show=False),
+        Binding("ctrl+j", "newline", "New line", show=False),
         Binding("super+v", "paste", "Paste", show=False),
         Binding("tab", "complete_command", "Complete", show=False),
         Binding("up", "previous_command", "Previous command", show=False),
@@ -111,10 +164,16 @@ class PromptInput(Input):
         self.app.complete_command()
 
     def action_previous_command(self) -> None:
-        self.app.move_command(-1)
+        if self.app.query_one("#commands", OptionList).display:
+            self.app.move_command(-1)
+        else:
+            self.action_cursor_up()
 
     def action_next_command(self) -> None:
-        self.app.move_command(1)
+        if self.app.query_one("#commands", OptionList).display:
+            self.app.move_command(1)
+        else:
+            self.action_cursor_down()
 
     def action_hide_commands(self) -> None:
         self.app.query_one("#commands", OptionList).display = False
@@ -128,12 +187,14 @@ class ConsoleApp(App[None]):
     Screen { layout: vertical; }
     #status { height: 1; padding: 0 1; background: $panel; color: $text; }
     #transcript { height: 1fr; min-height: 1; border: round $accent; padding: 0 1;
-                  overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable; }
+                  overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable;
+                  scrollbar-size: 1 1; }
     #transcript Markdown { height: auto; margin: 0 0 1 0; }
     #progress { height: 1; padding: 0 1; color: $accent; }
     #commands { height: auto; max-height: 7; margin: 0 1; border: round $accent; }
     #command-hint { height: 1; padding: 0 1; color: $text-muted; }
-    #prompt { height: 3; margin: 0 1; }
+    #prompt { height: 3; min-height: 3; margin: 0 1; border: round $accent;
+              scrollbar-size: 1 1; }
     """
     BINDINGS = [
         Binding("ctrl+p", "command_palette", "Commands", priority=True),
@@ -141,8 +202,8 @@ class ConsoleApp(App[None]):
         Binding("f6", "copy_selection", "Copy selection", priority=True),
         ("ctrl+c", "interrupt", "Cancel turn / quit"),
         ("ctrl+q", "quit", "Quit"),
-        ("pageup", "history_up", "History up"),
-        ("pagedown", "history_down", "History down"),
+        Binding("pageup", "history_up", "History up", priority=True),
+        Binding("pagedown", "history_down", "History down", priority=True),
     ]
 
     def __init__(self, gateway: Any, store: SQLiteStore, *, agent_id: str) -> None:
@@ -164,6 +225,8 @@ class ConsoleApp(App[None]):
         self._activities: dict[object, tuple[str, float]] = {}
         self._command_running = False
         self._completion_matches: list[str] = []
+        self._environment_choices: tuple[str, ...] = ()
+        self._notified_turns: set[str] = set()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -172,7 +235,8 @@ class ConsoleApp(App[None]):
         yield VerticalScroll(id="transcript")
         yield OptionList(id="commands")
         yield Static(
-            "/ commands · ↑/↓ choose · Tab complete · Enter send · Esc close", id="command-hint"
+            "/ commands · ↑/↓ choose · Tab complete · Enter send · Shift-Enter newline",
+            id="command-hint",
         )
         yield PromptInput(placeholder="Message or / command · /help · /delete-all-env", id="prompt")
         yield Footer()
@@ -231,15 +295,15 @@ class ConsoleApp(App[None]):
 
     def action_copy_selection(self) -> None:
         selected = self.screen.get_selected_text()
-        if not selected and isinstance(self.focused, Input):
+        if not selected and isinstance(self.focused, PromptInput):
             selected = self.focused.selected_text
         if selected:
             self.copy_to_clipboard(selected)
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id != "prompt":
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "prompt":
             return
-        value = event.value
+        value = event.text_area.text
         menu = self.query_one("#commands", OptionList)
         self._completion_matches = [
             command
@@ -264,7 +328,7 @@ class ConsoleApp(App[None]):
         if not menu.display or not self._completion_matches:
             return False
         command = self._completion_matches[menu.highlighted or 0]
-        prompt = self.query_one("#prompt", Input)
+        prompt = self.query_one("#prompt", PromptInput)
         prompt.value = command + (" " if command in {"/use", "/delete-env"} else "")
         prompt.cursor_position = len(prompt.value)
         menu.display = False
@@ -291,7 +355,7 @@ class ConsoleApp(App[None]):
         extra = f" · {len(self._activities)} operations" if len(self._activities) > 1 else ""
         widget.update(f"{frame} {label} · {elapsed:.1f}s{extra}")
 
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
+    async def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
         value = event.value.strip()
         if value.startswith("/") and value not in COMMANDS and " " not in value:
             if self.complete_command():
@@ -515,6 +579,7 @@ class ConsoleApp(App[None]):
                 status = reported_status
             await asyncio.to_thread(self.store.set_interaction_status, local_id, status)
             await self._append_snapshot_details(snapshot)
+            self._notify_turn_finished(interaction_id, status)
             if status == "requires_continuation":
                 await self._show_requires_continuation()
             elif is_terminal_status(status):
@@ -533,6 +598,7 @@ class ConsoleApp(App[None]):
                 await asyncio.to_thread(
                     self.store.set_interaction_status, local_id, reported_status
                 )
+                self._notify_turn_finished(interaction_id, reported_status)
                 if reported_status == "requires_continuation":
                     await self._show_requires_continuation()
                 else:
@@ -576,6 +642,7 @@ class ConsoleApp(App[None]):
                 "\n\n> The Interaction finished with incomplete results; it cannot be used "
                 "as the previous turn for a follow-up."
             )
+        self._notify_turn_finished(snapshot.interaction_id, snapshot.status)
         self._set_status(f"Finished · {snapshot.status}")
 
     async def _handle_turn_error(self, exc: Exception) -> None:
@@ -749,10 +816,17 @@ class ConsoleApp(App[None]):
             self._set_status("Environment list failed")
             await self._say(f"Could not list Environments (`{type(exc).__name__}`).")
             return
+        self._environment_choices = tuple(e.environment_id for e in environments)
         await self._say(_environment_table(environments))
         self._set_status(f"{len(environments)} Environment(s) · API-reported file metadata")
 
     async def _use_environment(self, environment_id: str) -> None:
+        if environment_id.isdecimal():
+            number = int(environment_id)
+            if not 1 <= number <= len(self._environment_choices):
+                await self._say("Unknown Environment number. Run `/env` and use `/use <number>`.")
+                return
+            environment_id = self._environment_choices[number - 1]
         self._set_status(f"Checking Environment {environment_id}…")
         try:
             environment = await asyncio.to_thread(self.gateway.get_environment, environment_id)
@@ -1017,7 +1091,7 @@ class ConsoleApp(App[None]):
         await self._say(
             "## Commands\n\n"
             "- `/env` — list cloud Environments with API-reported size and file count.\n"
-            "- `/use <environment-id>` — select an existing Environment.\n"
+            "- `/use <number or id>` — select from the last `/env` list or by full ID.\n"
             "- `/new` — next message creates a new Environment and conversation.\n"
             "- `/new-chat` — next message creates a fresh conversation in the selected "
             "Environment.\n"
@@ -1087,6 +1161,11 @@ class ConsoleApp(App[None]):
     def action_history_down(self) -> None:
         self.query_one("#transcript", VerticalScroll).scroll_page_down(animate=False)
 
+    def _notify_turn_finished(self, interaction_id: str, status: str) -> None:
+        if is_terminal_status(status) and interaction_id not in self._notified_turns:
+            self._notified_turns.add(interaction_id)
+            self.bell()
+
     def _set_status(self, message: str) -> None:
         if self.is_running:
             self.query_one("#status", Static).update(message)
@@ -1096,17 +1175,30 @@ def _environment_table(environments: list[EnvironmentSummary]) -> str:
     if not environments:
         return "No Environments returned by Gemini."
     lines = [
-        "| Environment ID | Status | Files | API-reported size | Last accessed |",
-        "|---|---|---:|---:|---|",
+        "| # | Environment ID | Status | Files | API-reported size | Last accessed (local) |",
+        "|---:|---|---|---:|---:|---|",
     ]
-    for environment in environments:
-        last_accessed = environment.last_accessed or "—"
+    for number, environment in enumerate(environments, 1):
+        last_accessed = _compact_time(environment.last_accessed)
         lines.append(
-            f"| `{_escape_markdown(environment.environment_id)}` | {environment.status} | "
+            f"| {number} | `{_escape_markdown(environment.environment_id)}` | "
+            f"{environment.status} | "
             f"{_format_count(environment.file_count, 'file')} | "
             f"{format_bytes(environment.size_bytes)} | {_escape_markdown(last_accessed)} |"
         )
     return "\n".join(lines)
+
+
+def _compact_time(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return parsed.strftime("%y-%m-%d %H:%M") + " ?"
+        return parsed.astimezone().strftime("%y-%m-%d %H:%M")
+    except ValueError:
+        return "—"
 
 
 def _format_count(value: int | None, singular: str) -> str:

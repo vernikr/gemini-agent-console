@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** **51 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** **55 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -94,3 +94,22 @@ Type a prefix to filter, use Up/Down to select, Tab or a mouse click to complete
 and Escape to close. Enter on an incomplete command fills the selection without
 executing it; Enter on the full command submits it. Destructive commands still
 require the separate `y` + Enter confirmation.
+
+## Input and Environment shortcuts
+
+The multiline input grows with explicit newlines and soft-wrapped text, up to one
+third of the terminal height, then scrolls internally. Enter sends; Shift-Enter or
+Ctrl-J inserts a newline (some terminals cannot distinguish Shift-Enter from Enter;
+use Ctrl-J in that case). Up/Down navigate the document unless command suggestions
+are open. Existing clipboard paste preserves multiline text without submitting it.
+
+`/env` numbers rows starting at 1; `/use 1` selects the first Environment from that
+last displayed `/env` snapshot. Full IDs still work. Run `/env` before using numbers;
+invalid numbers are rejected without changing selection. Last-access timestamps
+are displayed in the client machine's local timezone as `YY-MM-DD HH:MM`.
+
+Confirmed terminal turn statuses emit one terminal bell per Interaction per process,
+including completion/failure/cancellation, but not an unconfirmed disconnection or
+`requires_continuation`. Whether the bell is audible or visual depends on terminal
+settings (enable Audible Bell in Terminal settings). Transcript and input scrollbars
+are one cell wide.
