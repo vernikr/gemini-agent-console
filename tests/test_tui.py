@@ -972,3 +972,57 @@ async def test_completed_turn_rings_once_but_unconfirmed_status_does_not():
         app._notify_turn_finished("int-1", "completed")
         assert len(bells) == 1
     store.close()
+
+
+class RejectedCreateGateway(FakeGateway):
+    def create_interaction(self, **kwargs):
+        from test_errors import APIError
+
+        self.create_calls.append(kwargs)
+        raise APIError(429, "Project environment storage quota exceeded. secret-prompt-echo")
+
+
+@pytest.mark.asyncio
+async def test_create_rejection_shows_reason_and_allows_only_manual_retry():
+    gateway = RejectedCreateGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", Input)
+        prompt.value = "hello"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        text = "\n".join(w.source for w in app.query(Markdown))
+        assert "HTTP 429" in text
+        assert "Environment storage quota exceeded" in text
+        assert "secret-prompt-echo" not in text
+        assert len(gateway.create_calls) == 1
+        assert store.latest_conversation().status == "idle"
+        prompt.value = "manual retry"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        assert len(gateway.create_calls) == 2
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_create_followup_explains_local_block_without_literal_newlines():
+    gateway = AmbiguousCreateGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for message in ("hello", "again"):
+            app.query_one("#prompt", Input).value = message
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            await app.workers.wait_for_complete()
+        text = "\n".join(w.source for w in app.query(Markdown))
+        assert "Turn blocked by local conversation state" in text
+        assert r"\n\n> Client error" not in text
+        assert "No new request was sent" in text
+        assert len(gateway.create_calls) == 1
+    store.close()

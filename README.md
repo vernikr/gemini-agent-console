@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** **70 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** **81 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -181,3 +181,20 @@ Git transport authentication remains unverified live until storage capacity is f
 
 References: https://aistudio.google.com/docs/agent-credentials and
 https://aistudio.google.com/docs/agent-environment#refresh-credentials .
+
+## Error diagnostics and create outcomes
+
+Errors display a validated HTTP status and a canonical explanation/recovery action.
+In particular, HTTP 429 with the Environment storage quota message is distinguished
+from a generic rate/quota limit. Raw exception payloads, headers and provider messages
+are never echoed: they can contain credentials or prompt text. Diagnostics are only
+shown in the current UI; SQLite still stores identifiers/statuses, not error messages.
+
+Definitive create rejections (recognized client HTTP errors including 429) mark only
+the rejected local intent as failed, restoring the prior conversation chain. No
+automatic retry is made, but a manual retry is no longer blocked by a false unknown
+outcome. Timeouts, unclassified failures and server errors remain ambiguous and block
+resubmission until reconciled. A blocked local turn explains that no new request was
+sent and points to `/conversations`, `/continue` or Gemini activity. Literal escaped
+newline artifacts in client-error rendering have been removed. This does not silently
+clear older unknown intents created by previous application versions.

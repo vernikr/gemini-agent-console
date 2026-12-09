@@ -19,6 +19,7 @@ from textual.message import Message
 from textual.widgets import Footer, Header, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from .errors import describe_error
 from .formatting import format_bytes
 from .github_auth import GitHubAuthError
 from .models import EnvironmentSummary, InteractionSnapshot, StreamEvent, is_terminal_status
@@ -347,7 +348,7 @@ class ConsoleApp(App[None]):
             self.complete_command()
 
     def _render_progress(self) -> None:
-        if not self.is_mounted:
+        if not self.is_mounted or not self.screen_stack:
             return
         widgets = list(self.screen_stack[0].query("#progress"))
         if not widgets:
@@ -380,7 +381,7 @@ class ConsoleApp(App[None]):
         try:
             await self._process_submission(value)
         except Exception as exc:
-            await self._say(f"Operation failed (`{type(exc).__name__}`); not retried.")
+            await self._say(describe_error(exc).display())
         finally:
             self._command_running = False
 
@@ -475,13 +476,19 @@ class ConsoleApp(App[None]):
                 await asyncio.to_thread(self.store.set_interaction_status, local_id, "failed")
                 raise
             except Exception as exc:
-                await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
-                await self._append_agent_text(
-                    "\n\n> The create request did not return a confirmed result. "
-                    "It was **not** retried automatically. Check Gemini activity before trying "
-                    f"again. ({type(exc).__name__})"
-                )
-                self._set_status("Create outcome unknown · automatic retry disabled")
+                error = describe_error(exc)
+                if error.rejected:
+                    await asyncio.to_thread(self.store.mark_create_rejected, local_id)
+                    await self._append_agent_text("\n\n" + error.display())
+                    self._set_status("Request rejected · no automatic retry")
+                else:
+                    await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
+                    await self._append_agent_text(
+                        "\n\n" + error.display() + "\n\n"
+                        "The create request did not return a confirmed result. "
+                        "It was **not** retried automatically."
+                    )
+                    self._set_status("Create outcome unknown · automatic retry disabled")
                 return
 
             self._active_interaction_id = snapshot.interaction_id
@@ -628,7 +635,8 @@ class ConsoleApp(App[None]):
                 )
                 await self._append_agent_text(
                     "\n\n> The stream ended before a terminal status was confirmed. "
-                    "The remote Interaction may still be running; do not start another turn yet."
+                    "The remote Interaction may still be running; "
+                    "do not start another turn yet.\n\n" + describe_error(exc).display()
                 )
 
     async def _append_snapshot_details(self, snapshot: InteractionSnapshot) -> None:
@@ -686,17 +694,27 @@ class ConsoleApp(App[None]):
             else:
                 await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
 
-        await self._append_agent_text(
-            f"\\n\\n> Client error: `{type(exc).__name__}`. "
-            "The prompt was not automatically resent. Check the remote Interaction status "
-            "before trying again."
-        )
+        if isinstance(exc, RuntimeError) and not local_id:
+            # Local state checks have canonical explanations; do not echo arbitrary exceptions.
+            await self._append_agent_text(
+                "\n\n**Turn blocked by local conversation state**\n\n"
+                "The previous Interaction is unresolved or cannot be chained. "
+                "No new request was sent. Use /conversations to inspect its status; "
+                "/continue can reconcile a known remote ID. If no ID was returned, "
+                "check Gemini activity before starting a separate /new-chat."
+            )
+        else:
+            await self._append_agent_text("\n\n" + describe_error(exc).display())
         if reconciled_status == "requires_continuation":
             await self._show_requires_continuation()
         elif reconciled_status:
             self._set_status(f"Remote status reconciled · {reconciled_status}")
         else:
-            self._set_status("Client error · remote outcome requires reconciliation")
+            self._set_status(
+                "Turn blocked · inspect /conversations"
+                if not local_id
+                else "Client error · remote outcome requires reconciliation"
+            )
 
     @activity("Requesting cancellation")
     async def _cancel_active(self) -> None:
@@ -842,7 +860,7 @@ class ConsoleApp(App[None]):
             environments = await asyncio.to_thread(self.gateway.list_environments)
         except Exception as exc:
             self._set_status("Environment list failed")
-            await self._say(f"Could not list Environments (`{type(exc).__name__}`).")
+            await self._say("Could not list Environments.\n\n" + describe_error(exc).display())
             return
         self._environment_choices = tuple(e.environment_id for e in environments)
         await self._say(_environment_table(environments))
@@ -862,7 +880,7 @@ class ConsoleApp(App[None]):
             self._set_status("Environment lookup failed")
             await self._say(
                 f"Could not load Environment `{_escape_markdown(environment_id)}` "
-                f"(`{type(exc).__name__}`)."
+                "\n\n" + describe_error(exc).display()
             )
             return
         self._environment_id = environment.environment_id
@@ -1023,7 +1041,9 @@ class ConsoleApp(App[None]):
         try:
             environments = await asyncio.to_thread(self.gateway.list_environments)
         except Exception as exc:
-            await self._say(f"Environment list failed (`{type(exc).__name__}`). Nothing deleted.")
+            await self._say(
+                "Environment list failed. Nothing deleted.\n\n" + describe_error(exc).display()
+            )
             return
         if not environments:
             await self._say("No Environments to delete.")
@@ -1059,7 +1079,7 @@ class ConsoleApp(App[None]):
             except Exception as exc:
                 await self._say(
                     f"Delete failed for `{_escape_markdown(environment_id)}` "
-                    f"(`{type(exc).__name__}`); not retried."
+                    "Not retried.\n\n" + describe_error(exc).display()
                 )
                 continue
             deleted += 1
@@ -1079,7 +1099,8 @@ class ConsoleApp(App[None]):
         except Exception as exc:
             self._set_status("Environment lookup failed")
             await self._say(
-                f"Could not load Environment (`{type(exc).__name__}`); nothing was deleted."
+                "Could not load Environment; nothing was deleted.\n\n"
+                + describe_error(exc).display()
             )
             return
         self._pending_delete_id = environment.environment_id
@@ -1106,7 +1127,7 @@ class ConsoleApp(App[None]):
             await asyncio.to_thread(self.gateway.delete_environment, environment_id)
         except Exception as exc:
             self._set_status("Environment deletion failed")
-            await self._say(f"Environment delete failed (`{type(exc).__name__}`).")
+            await self._say("Environment delete failed.\n\n" + describe_error(exc).display())
             return
         if self._environment_id == environment_id:
             self._environment_id = None

@@ -213,6 +213,28 @@ class SQLiteStore:
             )
 
     @_serialized
+    def mark_create_rejected(self, local_id: str) -> None:
+        """Record a definitive API rejection without poisoning the prior chain."""
+        with self._connection:
+            row = self._connection.execute(
+                "SELECT conversation_id, remote_id FROM interactions WHERE local_id = ?",
+                (local_id,),
+            ).fetchone()
+            if row is None or row["remote_id"]:
+                raise RuntimeError("Cannot reject an intent with a confirmed remote ID")
+            self._connection.execute(
+                "UPDATE interactions SET status = 'failed', completed_at = ? WHERE local_id = ?",
+                (_now(), local_id),
+            )
+            self._connection.execute(
+                """UPDATE conversations SET status = COALESCE(
+                    (SELECT status FROM interactions
+                     WHERE remote_id = conversations.latest_interaction_id), 'idle'),
+                    updated_at = ? WHERE conversation_id = ?""",
+                (_now(), row["conversation_id"]),
+            )
+
+    @_serialized
     def mark_outcome_unknown(self, local_id: str) -> None:
         self.set_interaction_status(local_id, "outcome_unknown")
 

@@ -116,3 +116,19 @@ def test_database_file_is_created_under_explicit_app_data_path(tmp_path) -> None
     assert path.exists()
     assert store.latest_conversation() is None
     store.close()
+
+
+def test_rejected_followup_preserves_completed_remote_chain():
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(agent_id="test", environment_id="env")
+    first = store.begin_interaction(conversation.conversation_id, None)
+    store.attach_remote_interaction(
+        first, remote_id="remote-1", environment_id="env", status="completed"
+    )
+    rejected = store.begin_interaction(conversation.conversation_id, "remote-1")
+    store.mark_create_rejected(rejected)
+    restored = store.get_conversation(conversation.conversation_id)
+    assert restored.status == "completed"
+    assert restored.latest_interaction_id == "remote-1"
+    store.begin_interaction(conversation.conversation_id, "remote-1")
+    store.close()
