@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** **39 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** **44 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -53,3 +53,17 @@ Only text actually emitted by the API can be streamed: tool execution can have q
 periods, and private thought summaries/signatures are not displayed.
 
 Ctrl-P opens the command palette even when the message input has focus or a turn is running.
+
+## Bulk Environment deletion
+
+Use `/delete-all-env` to preview all API-listed Environments and a safe deletion subset.
+Nothing is deleted until `/confirm-delete-all <token>` is entered with the displayed token.
+The confirmed set is fixed; subsequently created Environments are not included. Each
+candidate is rechecked immediately before deletion. Only locally tracked Environments
+whose known conversations and latest remote Interactions are terminal are eligible.
+Active, unresolved (including `requires_continuation`), untracked and unverifiable
+Environments are skipped. The API does not expose a list of all Interactions, so this
+cannot detect runs started by another client; avoid concurrent use during deletion.
+There is no automatic cancellation or automatic retry after a delete error. Cloud files
+in deleted Environments are permanently removed. Bulk deletion is blocked during an
+active local turn and the confirmation token is single-use.

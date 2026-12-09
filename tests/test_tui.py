@@ -603,3 +603,94 @@ async def test_ctrl_p_opens_palette_from_input_and_during_active_stream():
     finally:
         gateway.release.set()
         store.close()
+
+
+class BulkDeleteGateway(FakeGateway):
+    def __init__(self):
+        super().__init__()
+        self.deleted = []
+        self.remote_status = "completed"
+        self.fail = False
+
+    def list_environments(self):
+        return [EnvironmentSummary("env-1"), EnvironmentSummary("untracked-env")]
+
+    def get_interaction(self, interaction_id):
+        return InteractionSnapshot(interaction_id, "env-1", self.remote_status)
+
+    def delete_environment(self, environment_id):
+        if self.fail:
+            raise RuntimeError("Simulated delete failure")
+        self.deleted.append(environment_id)
+
+
+def bulk_delete_store():
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(agent_id="test", environment_id="env-1")
+    local_id = store.begin_interaction(conversation.conversation_id, None)
+    store.attach_remote_interaction(
+        local_id, remote_id="int-1", environment_id="env-1", status="completed"
+    )
+    return store
+
+
+@pytest.mark.asyncio
+async def test_bulk_delete_requires_confirmation_and_only_uses_safe_snapshot():
+    gateway = BulkDeleteGateway()
+    store = bulk_delete_store()
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await app._handle_command("/delete-all-env")
+        assert not gateway.deleted
+        token, candidates = app._pending_delete_all
+        assert candidates == ("env-1",)
+        app._environment_id = "env-1"
+        app._conversation = store.latest_conversation()
+        await app._handle_command(f"/confirm-delete-all {token}")
+        assert gateway.deleted == ["env-1"]
+        assert app._environment_id is None
+        assert app._conversation is None
+        await app._handle_command(f"/confirm-delete-all {token}")
+        assert gateway.deleted == ["env-1"]
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["in_progress", "requires_continuation", "unknown"])
+async def test_bulk_delete_rechecks_status_at_confirmation(status):
+    gateway = BulkDeleteGateway()
+    store = bulk_delete_store()
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await app._handle_command("/delete-all-env")
+        token, _ = app._pending_delete_all
+        gateway.remote_status = status
+        await app._handle_command(f"/confirm-delete-all {token}")
+        assert not gateway.deleted
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_bulk_delete_wrong_token_busy_guard_and_partial_failure():
+    gateway = BulkDeleteGateway()
+    store = bulk_delete_store()
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await app._handle_command("/delete-all-env")
+        await app._handle_command("/confirm-delete-all wrong")
+        assert not gateway.deleted
+        assert app._pending_delete_all is None
+        app._busy = True
+        await app._handle_command("/delete-all-env")
+        assert app._pending_delete_all is None
+        app._busy = False
+        await app._handle_command("/delete-all-env")
+        token, _ = app._pending_delete_all
+        gateway.fail = True
+        await app._handle_command(f"/confirm-delete-all {token}")
+        assert not gateway.deleted
+        assert app._pending_delete_all is None
+    store.close()

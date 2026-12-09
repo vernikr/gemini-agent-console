@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import shlex
 from collections.abc import Iterator
 from typing import Any
@@ -70,6 +71,7 @@ class ConsoleApp(App[None]):
         self._active_markdown: Markdown | None = None
         self._interaction_output_text: dict[str, str] = {}
         self._pending_delete_id: str | None = None
+        self._pending_delete_all: tuple[str, tuple[str, ...]] | None = None
         self._cancel_requested = False
 
     def compose(self) -> ComposeResult:
@@ -482,6 +484,10 @@ class ConsoleApp(App[None]):
             await self._continue_conversation(args[0] if args else None)
         elif command in {"conversations", "chats"}:
             await self._list_conversations()
+        elif command == "delete-all-env" and not args:
+            await self._request_all_environments_delete()
+        elif command == "confirm-delete-all" and len(args) == 1:
+            await self._confirm_all_environments_delete(args[0])
         elif command == "delete-env" and len(args) == 1:
             await self._request_environment_delete(args[0])
         elif command == "confirm-delete" and len(args) == 1:
@@ -664,6 +670,97 @@ class ConsoleApp(App[None]):
             )
         await self._say("\n".join(lines) + "\n\nUse `/continue <full-conversation-id>` to resume.")
 
+    async def _environment_safe_for_bulk_delete(self, environment_id: str) -> bool:
+        conversations = await asyncio.to_thread(self.store.list_conversations)
+        matching = [c for c in conversations if c.environment_id == environment_id]
+        # The API offers no Interaction list endpoint. Unknown runs cannot be reconciled.
+        if not matching:
+            return False
+        for conversation in matching:
+            if (
+                not is_terminal_status(conversation.status)
+                or not conversation.latest_interaction_id
+            ):
+                return False
+            try:
+                snapshot = await asyncio.to_thread(
+                    self.gateway.get_interaction, conversation.latest_interaction_id
+                )
+            except Exception:
+                return False
+            if snapshot.environment_id != environment_id or not is_terminal_status(snapshot.status):
+                return False
+        return True
+
+    async def _request_all_environments_delete(self) -> None:
+        self._pending_delete_all = None
+        self._pending_delete_id = None
+        try:
+            environments = await asyncio.to_thread(self.gateway.list_environments)
+        except Exception as exc:
+            await self._say(f"Environment list failed (`{type(exc).__name__}`). Nothing deleted.")
+            return
+        if not environments:
+            await self._say("No Environments to delete.")
+            return
+        candidates: list[str] = []
+        skipped: list[str] = []
+        for environment in environments:
+            target = (
+                candidates
+                if await self._environment_safe_for_bulk_delete(environment.environment_id)
+                else skipped
+            )
+            target.append(environment.environment_id)
+        await self._say(
+            "## Bulk Environment deletion preview\n\n"
+            + _environment_table(environments)
+            + "\n\nEligible: "
+            + str(len(candidates))
+            + ". Skipped (unresolved, untracked, or status could not be verified): "
+            + (", ".join(f"`{_escape_markdown(i)}`" for i in skipped) or "none")
+            + ". No running Interaction will be cancelled automatically."
+        )
+        if not candidates:
+            await self._say("Nothing can be safely deleted. Reconcile active/unknown runs first.")
+            return
+        token = secrets.token_hex(4)
+        self._pending_delete_all = (token, tuple(candidates))
+        await self._say(
+            "This permanently deletes cloud files in the eligible Environments. "
+            f"Type `/confirm-delete-all {token}` to confirm this exact list. "
+            "New Environments will not be included."
+        )
+
+    async def _confirm_all_environments_delete(self, token: str) -> None:
+        pending = self._pending_delete_all
+        self._pending_delete_all = None
+        if pending is None or not secrets.compare_digest(token, pending[0]):
+            await self._say("Bulk confirmation did not match. Nothing was deleted; request again.")
+            return
+        deleted = 0
+        for environment_id in pending[1]:
+            if not await self._environment_safe_for_bulk_delete(environment_id):
+                await self._say(f"Skipped `{_escape_markdown(environment_id)}`: status not safe.")
+                continue
+            try:
+                await asyncio.to_thread(self.gateway.delete_environment, environment_id)
+            except Exception as exc:
+                await self._say(
+                    f"Delete failed for `{_escape_markdown(environment_id)}` "
+                    f"(`{type(exc).__name__}`); not retried."
+                )
+                continue
+            deleted += 1
+            if self._environment_id == environment_id:
+                self._environment_id = None
+            if self._conversation and self._conversation.environment_id == environment_id:
+                self._conversation = None
+        await self._say(
+            f"Bulk deletion finished: {deleted} deleted of {len(pending[1])} confirmed."
+        )
+        self._set_status("Bulk Environment deletion finished")
+
     async def _request_environment_delete(self, environment_id: str) -> None:
         self._set_status(f"Checking Environment {environment_id} before deletion…")
         try:
@@ -738,6 +835,7 @@ class ConsoleApp(App[None]):
             "- `/continue [conversation-id]` — continue the latest or selected saved "
             "conversation.\n"
             "- `/conversations` — list locally saved IDs/statuses (no prompts or outputs).\n"
+            "- `/delete-all-env` — preview safe bulk deletion; confirm with the shown token.\n"
             "- `/delete-env <id>` — inspect then request deletion; confirm with the shown token.\n"
             "- `/cancel` or **Ctrl-C** — request remote cancellation and wait for "
             "terminal status.\n"
