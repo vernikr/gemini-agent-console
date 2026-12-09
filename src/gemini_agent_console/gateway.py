@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from .config import API_VERSION, DEFAULT_AGENT_ID
+from .github_auth import GitHubProfile, environment_request
 from .models import EnvironmentSummary, InteractionSnapshot, StreamEvent
 
 
@@ -19,12 +20,14 @@ class GeminiGateway:
         api_key: str,
         *,
         agent_id: str = DEFAULT_AGENT_ID,
+        github_profile: GitHubProfile | None = None,
         read_client: Any | None = None,
         create_client: Any | None = None,
     ) -> None:
         if not api_key and (read_client is None or create_client is None):
             raise ValueError("Gemini API key is required")
         self.agent_id = agent_id
+        self.github_profile = github_profile
 
         if read_client is None or create_client is None:
             from google import genai
@@ -58,10 +61,15 @@ class GeminiGateway:
         if not prompt.strip():
             raise ValueError("Prompt must not be empty")
 
+        environment = (
+            environment_request(self._read_client, environment_id, self.github_profile)
+            if self.github_profile
+            else environment_id or "remote"
+        )
         request: dict[str, Any] = {
             "agent": self.agent_id,
             "input": prompt,
-            "environment": environment_id or "remote",
+            "environment": environment,
             "background": True,
             "store": True,
         }
@@ -79,6 +87,10 @@ class GeminiGateway:
                 errors=snapshot.errors,
             )
         return snapshot
+
+    def check_environment_auth(self, environment_id: str | None) -> None:
+        if environment_id and self.github_profile:
+            environment_request(self._read_client, environment_id, self.github_profile)
 
     def get_interaction(self, interaction_id: str) -> InteractionSnapshot:
         result = self._read_client.interactions.get(id=interaction_id)

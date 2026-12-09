@@ -20,6 +20,7 @@ from textual.widgets import Footer, Header, Markdown, OptionList, Static, TextAr
 from textual.widgets.option_list import Option
 
 from .formatting import format_bytes
+from .github_auth import GitHubAuthError
 from .models import EnvironmentSummary, InteractionSnapshot, StreamEvent, is_terminal_status
 from .store import ConversationRecord, SQLiteStore
 
@@ -35,6 +36,7 @@ COMMANDS = {
     "/continue": "Resume conversation · /continue [id]",
     "/conversations": "Show saved conversation IDs/statuses",
     "/cancel": "Request remote cancellation",
+    "/github": "Show automatic GitHub access profile",
     "/delete-env": "Delete one Environment · /delete-env <id>",
     "/delete-all-env": "Delete ALL listed Environments · confirmation y/n",
 }
@@ -255,6 +257,11 @@ class ConsoleApp(App[None]):
             "Type `/` for suggestions; use arrows and Tab to complete."
         )
         self._set_status("New cloud Environment · Gemini Managed Agent")
+        if getattr(self.gateway, "github_profile", None):
+            await self._say(
+                "GitHub access enabled for all next turns (Git HTTPS + API). "
+                "Existing network rules are preserved; profile attaches on next turn."
+            )
         latest = self.store.latest_conversation()
         if latest:
             self._set_status(
@@ -446,6 +453,10 @@ class ConsoleApp(App[None]):
                     "Only a completed Interaction can be used as previous_interaction_id. "
                     "Wait for completion or start `/new-chat` in the same Environment."
                 )
+            if hasattr(self.gateway, "check_environment_auth"):
+                await asyncio.to_thread(
+                    self.gateway.check_environment_auth, conversation.environment_id
+                )
             local_id = await asyncio.to_thread(
                 self.store.begin_interaction,
                 conversation.conversation_id,
@@ -460,6 +471,9 @@ class ConsoleApp(App[None]):
                     environment_id=conversation.environment_id,
                     previous_interaction_id=previous_id,
                 )
+            except GitHubAuthError:
+                await asyncio.to_thread(self.store.set_interaction_status, local_id, "failed")
+                raise
             except Exception as exc:
                 await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
                 await self._append_agent_text(
@@ -507,6 +521,9 @@ class ConsoleApp(App[None]):
                 self.gateway.stream_interaction, snapshot.interaction_id
             )
             await self._consume_stream(stream, local_id, snapshot.interaction_id)
+        except GitHubAuthError as exc:
+            await self._say(_escape_markdown(str(exc)))
+            self._set_status("GitHub profile check failed · no turn sent")
         except RuntimeError as exc:
             await self._handle_turn_error(exc)
         except Exception as exc:
@@ -751,6 +768,7 @@ class ConsoleApp(App[None]):
             "help",
             "h",
             "?",
+            "github",
             "cancel",
             "delete-all-env",
             "confirm-delete-all",
@@ -803,6 +821,16 @@ class ConsoleApp(App[None]):
             await self._request_environment_delete(args[0])
         elif command == "confirm-delete" and len(args) == 1:
             await self._confirm_environment_delete(args[0])
+        elif command == "github":
+            profile = getattr(self.gateway, "github_profile", None)
+            if profile:
+                await self._say(
+                    "GitHub access enabled for subsequent turns in new and existing Environments. "
+                    f"Managed IDs: `{profile.git_credential_id}`, `{profile.api_credential_id}`. "
+                    "No PAT is stored in this console. Current active turns are unchanged."
+                )
+            else:
+                await self._say("GitHub access disabled. Run `uv run gma github setup` in a shell.")
         elif command == "cancel":
             await self._cancel_active()
         else:
@@ -1100,6 +1128,7 @@ class ConsoleApp(App[None]):
             "- `/conversations` — list locally saved IDs/statuses (no prompts or outputs).\n"
             "- `/delete-all-env` — delete ALL listed Environments after confirmation.\n"
             "- `/delete-env <id>` — inspect then request deletion; confirm with `y`.\n"
+            "- `/github` — show automatic GitHub access profile.\n"
             "- `/cancel` or **Ctrl-C** — request remote cancellation and wait for "
             "terminal status.\n"
             "- **Ctrl-Q** — quit the TUI.\n\n"
