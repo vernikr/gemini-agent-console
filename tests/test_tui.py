@@ -119,6 +119,39 @@ async def test_tui_sends_prompt_and_streams_without_persisting_text() -> None:
 
 
 @pytest.mark.asyncio
+async def test_conversations_command_shows_full_ids_for_resuming() -> None:
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(
+        agent_id="agent-test", environment_id="env-full-123456"
+    )
+    local_id = store.begin_interaction(conversation.conversation_id, previous_id=None)
+    store.attach_remote_interaction(
+        local_id,
+        remote_id="interaction-full-123456",
+        environment_id="env-full-123456",
+        status="completed",
+    )
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = "/conversations"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        tables = [widget.source for widget in app.query(Markdown)]
+        conversation_table = next(
+            source for source in tables if conversation.conversation_id in source
+        )
+        assert "env-full-123456" in conversation_table
+        assert "interaction-full-123456" in conversation_table
+
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_tui_reattaches_to_an_unfinished_saved_interaction() -> None:
     gateway = ReattachingGateway()
     store = SQLiteStore(":memory:")

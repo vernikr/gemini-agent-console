@@ -558,10 +558,10 @@ class ConsoleApp(App[None]):
         ]
         for conversation in conversations:
             lines.append(
-                "| `{}...` | `{}` | `{}...` | {} |".format(
-                    conversation.conversation_id[:8],
+                "| `{}` | `{}` | `{}` | {} |".format(
+                    conversation.conversation_id,
                     conversation.environment_id or "—",
-                    (conversation.latest_interaction_id or "—")[:8],
+                    conversation.latest_interaction_id or "—",
                     conversation.status,
                 )
             )
