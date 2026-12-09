@@ -468,24 +468,84 @@ class ConsoleApp(App[None]):
             return
         if not conversation.latest_interaction_id:
             await self._say(
-                "This conversation has no confirmed remote Interaction to continue from."
+                "This conversation has no confirmed remote Interaction to continue from. "
+                "Its create outcome may be unknown; do not resubmit the prompt automatically."
             )
             return
-        if conversation.status != "completed":
+
+        if conversation.status == "completed":
+            self._conversation = conversation
+            self._environment_id = conversation.environment_id
             await self._say(
-                f"Conversation `{conversation.conversation_id}` is `{conversation.status}`. "
-                "Only a completed Interaction may be used to continue a conversation. "
-                "Recovery/reattach for unfinished runs is not implemented in this first increment."
+                f"Continuing conversation `{conversation.conversation_id}` in Environment "
+                f"`{conversation.environment_id}` from completed Interaction "
+                f"`{conversation.latest_interaction_id}`."
             )
+            self._set_status(f"Conversation {conversation.conversation_id[:8]} · continue")
+            return
+
+        interaction = await asyncio.to_thread(
+            self.store.latest_interaction, conversation.conversation_id
+        )
+        if not interaction or not interaction.remote_id:
+            await self._say(
+                f"Conversation `{conversation.conversation_id}` has status `{conversation.status}` "
+                "but no confirmed remote Interaction ID. Check Gemini activity; the prompt will "
+                "not be retried automatically."
+            )
+            return
+        if conversation.status not in {
+            "creating",
+            "in_progress",
+            "requires_action",
+            "outcome_unknown",
+        }:
+            await self._say(
+                f"The latest Interaction is `{conversation.status}`. Start `/new-chat` in this "
+                "Environment rather than chaining from a non-completed Interaction."
+            )
+            return
+        await self._reattach_interaction(conversation, interaction.local_id, interaction.remote_id)
+
+    async def _reattach_interaction(
+        self, conversation: ConversationRecord, local_id: str, interaction_id: str
+    ) -> None:
+        if self._busy:
+            await self._say("Another Interaction is already active in this console.")
             return
         self._conversation = conversation
         self._environment_id = conversation.environment_id
+        self._busy = True
+        self._active_local_id = local_id
+        self._active_interaction_id = interaction_id
+        self._active_markdown = None
+        self._cancel_requested = False
         await self._say(
-            f"Continuing conversation `{conversation.conversation_id}` in Environment "
-            f"`{conversation.environment_id}` from Interaction "
-            f"`{conversation.latest_interaction_id}`."
+            f"Reattaching to Interaction `{interaction_id}`. Managed Agent streams may replay "
+            "events from the beginning; only user-facing text is shown."
         )
-        self._set_status(f"Conversation {conversation.conversation_id[:8]} · continue")
+        await self._begin_agent_message()
+        self._set_status(f"Reattaching · {interaction_id}")
+        try:
+            snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
+            if is_terminal_status(snapshot.status):
+                await self._finish_from_snapshot(local_id, snapshot)
+            else:
+                stream = await asyncio.to_thread(self.gateway.stream_interaction, interaction_id)
+                await self._consume_stream(stream, local_id, interaction_id)
+        except Exception as exc:
+            await self._handle_turn_error(exc)
+        finally:
+            self._busy = False
+            self._active_local_id = None
+            self._active_interaction_id = None
+            self._active_markdown = None
+            self._cancel_requested = False
+            refreshed = await asyncio.to_thread(
+                self.store.get_conversation, conversation.conversation_id
+            )
+            if refreshed:
+                self._conversation = refreshed
 
     async def _list_conversations(self) -> None:
         conversations = await asyncio.to_thread(self.store.list_conversations)

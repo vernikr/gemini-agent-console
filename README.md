@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** first implementation increment is in place. The SDK surface was checked with `google-genai 3.8.0` on Python 3.15.2, and the mocked test suite passes; no live Gemini API call has been made. Reattachment of an unfinished Interaction after app restart is still pending. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** first implementation increment is in place. The SDK surface was checked with `google-genai 3.8.0` on Python 3.15.2, and the mocked test suite passes; no live Gemini API call has been made. `/continue` can reattach to a saved active Interaction by ID; Managed Agent streams may replay from the beginning. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -38,4 +38,4 @@ To use a different Keychain service name, set `GMA_KEYCHAIN_SERVICE`. For local 
 
 ## Current scope
 
-The first increment provides the API adapter, streamed chat UI, local ID/status index, Environment list/use/delete, chaining from a completed Interaction, and cancellation with status confirmation. Recovery/reattachment for a still-running Interaction after restarting the app is the next hardening item. Python 3.15 is the required runtime; the project targets 3.15.x, not 3.13. CI has no live Gemini calls.
+The first increment provides the API adapter, streamed chat UI, local ID/status index, Environment list/use/delete, chaining from a completed Interaction, remote cancellation with status confirmation, and reattachment to a saved active Interaction. Remaining hardening includes end-to-end testing against a real Managed Agent, replay/deduplication behavior, and reconciliation of ambiguous create outcomes without a returned ID. Python 3.15 is the required runtime; the project targets 3.15.x, not 3.13. CI has no live Gemini calls.

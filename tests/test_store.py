@@ -33,6 +33,25 @@ def test_store_keeps_only_local_ids_and_statuses() -> None:
     store.close()
 
 
+def test_latest_interaction_record_keeps_remote_pointer_for_recovery() -> None:
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(agent_id="agent-test", environment_id="env-1")
+    local_id = store.begin_interaction(conversation.conversation_id, previous_id=None)
+    store.attach_remote_interaction(
+        local_id,
+        remote_id="int-recover-me",
+        environment_id="env-1",
+        status="in_progress",
+    )
+
+    interaction = store.latest_interaction(conversation.conversation_id)
+    assert interaction is not None
+    assert interaction.local_id == local_id
+    assert interaction.remote_id == "int-recover-me"
+    assert interaction.status == "in_progress"
+    store.close()
+
+
 def test_unresolved_or_ambiguous_interaction_blocks_chained_turn() -> None:
     store = SQLiteStore(":memory:")
     conversation = store.create_conversation(agent_id="agent-test", environment_id="env-1")

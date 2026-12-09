@@ -9,7 +9,7 @@
 - Runtime обновлён на **Python 3.15.x** (`requires-python = ">=3.15,<3.16"`). Официальный Python 3.15.3 опубликован 8 декабря; реализация проверена на Python 3.15.2 и `google-genai 3.8.0` на Linux и macOS.
 - На macOS выполнены `uv sync`, `pytest` (**26 passed**), `ruff check`, `ruff format --check`; `gma --version` отвечает `gma 0.1.0`.
 - Есть первый рабочий срез: Textual chat, Gemini SDK gateway с `v1beta`, background Interactions, потоковый адаптер, ID-only SQLite, список/выбор/удаление Environments, продолжение завершённого разговора и удалённая отмена с ожиданием terminal status.
-- P0 проверен только по SDK-схеме и официальной документации; **live API-запросов не выполнялось**. Реальный end-to-end Managed Agent stream ещё не проверен. Автоматическое reattach незавершённого хода после перезапуска — следующий шаг.
+- P0 проверен только по SDK-схеме и официальной документации; **live API-запросов не выполнялось**. Реальный end-to-end Managed Agent stream ещё не проверен. Reattach сохранённого активного Interaction по ID теперь реализован, но его replay-поведение требует живой проверки.
 - Обычные тесты работают только с fake clients; локальные файлы и prompt/output в SQLite не сохраняются.
 
 ## 1. Решение в двух словах
@@ -205,8 +205,9 @@ interactions(id, conversation_id, previous_id, status, started_at,
 ### P2 — recovery/hardening (в работе следующим)
 
 - Реализованы paginated Environment list + API size/file count/last access, `use`, new chat in env и подтверждённый delete.
-- Осталось: после старта находить незавершённые известные Interactions, reattach/отмена и reconcile после потери сети.
-- `outcome_unknown` и блокировка auto-resubmit уже присутствуют; восстановление после ambiguous create требует улучшения UX.
+- `/continue` умеет получить сохранённый активный Interaction по ID и заново подключить stream; отмена блокирует удаление Environment с известным незавершённым run.
+- Осталось проверить reattach/replay на реальном Managed Agent и улучшить reconcile после потери сети. Managed Agent не даёт подтверждённый `event_id` cursor.
+- `outcome_unknown` и блокировка auto-resubmit уже присутствуют; если POST ушёл, но ID не вернулся, автоматическое нахождение этого run не обещается.
 
 ### P3 — hardening/release
 

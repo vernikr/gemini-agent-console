@@ -55,6 +55,22 @@ class FakeGateway:
         return None
 
 
+class ReattachingGateway(FakeGateway):
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_count = 0
+
+    def get_interaction(self, interaction_id):
+        self.get_count += 1
+        status = "in_progress" if self.get_count == 1 else "completed"
+        return InteractionSnapshot(
+            interaction_id=interaction_id,
+            environment_id="env-1",
+            status=status,
+            output_text="Cloud response" if status == "completed" else None,
+        )
+
+
 @pytest.mark.asyncio
 async def test_tui_mounts_with_cloud_only_notice_and_help_command() -> None:
     gateway = FakeGateway()
@@ -99,4 +115,33 @@ async def test_tui_sends_prompt_and_streams_without_persisting_text() -> None:
         database_dump = "\n".join(store._connection.iterdump())
         assert "Please do cloud work" not in database_dump
         assert "Cloud response" not in database_dump
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_tui_reattaches_to_an_unfinished_saved_interaction() -> None:
+    gateway = ReattachingGateway()
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(agent_id="agent-test", environment_id="env-1")
+    local_id = store.begin_interaction(conversation.conversation_id, previous_id=None)
+    store.attach_remote_interaction(
+        local_id,
+        remote_id="int-1",
+        environment_id="env-1",
+        status="in_progress",
+    )
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = f"/continue {conversation.conversation_id}"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        refreshed = store.get_conversation(conversation.conversation_id)
+        assert refreshed is not None
+        assert refreshed.status == "completed"
+        assert gateway.stream_calls == ["int-1"]
+        assert gateway.create_calls == []
     store.close()

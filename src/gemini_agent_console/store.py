@@ -22,6 +22,17 @@ class ConversationRecord:
     updated_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class InteractionRecord:
+    local_id: str
+    remote_id: str | None
+    conversation_id: str
+    previous_id: str | None
+    status: str
+    started_at: str
+    completed_at: str | None
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
@@ -200,6 +211,24 @@ class SQLiteStore:
             "SELECT * FROM conversations ORDER BY updated_at DESC"
         ).fetchall()
         return [_conversation_from_row(row) for row in rows]
+
+    def latest_interaction(self, conversation_id: str) -> InteractionRecord | None:
+        row = self._connection.execute(
+            """SELECT * FROM interactions WHERE conversation_id = ?
+               ORDER BY started_at DESC LIMIT 1""",
+            (conversation_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return InteractionRecord(
+            local_id=row["local_id"],
+            remote_id=row["remote_id"],
+            conversation_id=row["conversation_id"],
+            previous_id=row["previous_id"],
+            status=row["status"],
+            started_at=row["started_at"],
+            completed_at=row["completed_at"],
+        )
 
     def close(self) -> None:
         self._connection.close()
