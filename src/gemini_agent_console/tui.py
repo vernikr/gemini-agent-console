@@ -183,6 +183,7 @@ class PromptInput(TextArea):
 
 
 class ConsoleApp(App[None]):
+    RECONNECT_DELAYS = (2, 4, 8, 15, 30, 30, 30, 30)
     AUTO_FOCUS = "#prompt"
     TITLE = "Gemini Agent Console"
     SUB_TITLE = "Managed Agents · Cloud Environments"
@@ -230,6 +231,10 @@ class ConsoleApp(App[None]):
         self._completion_matches: list[str] = []
         self._environment_choices: tuple[str, ...] = ()
         self._notified_turns: set[str] = set()
+        self._stream_phase = "Connecting to stream"
+        self._last_stream_event: float | None = None
+        self._retry_at: float | None = None
+        self._reconnect_wakeup = asyncio.Event()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -358,6 +363,13 @@ class ConsoleApp(App[None]):
             widget.update("Ready")
             return
         label, started = next(reversed(self._activities.values()))
+        if self._busy and label in {"Agent turn", "Reconnecting"}:
+            label = self._stream_phase
+            if self._retry_at is not None:
+                remaining = max(0, self._retry_at - time.monotonic())
+                label += f" · retry in {remaining:.0f}s"
+            elif self._last_stream_event is not None and label.startswith("Connected"):
+                label += f" · last event {time.monotonic() - self._last_stream_event:.0f}s ago"
         elapsed = time.monotonic() - started
         frame = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.monotonic() * 10) % 10]
         extra = f" · {len(self._activities)} operations" if len(self._activities) > 1 else ""
@@ -430,6 +442,10 @@ class ConsoleApp(App[None]):
             return
 
         self._busy = True
+        self._reconnect_wakeup.clear()
+        self._stream_phase = "Creating Interaction"
+        self._last_stream_event = None
+        self._retry_at = None
         self._cancel_requested = False
         self._active_local_id = None
         self._active_interaction_id = None
@@ -524,10 +540,7 @@ class ConsoleApp(App[None]):
                 return
 
             self._set_status(f"Running · {snapshot.interaction_id}")
-            stream = await asyncio.to_thread(
-                self.gateway.stream_interaction, snapshot.interaction_id
-            )
-            await self._consume_stream(stream, local_id, snapshot.interaction_id)
+            await self._consume_stream(None, local_id, snapshot.interaction_id)
         except GitHubAuthError as exc:
             await self._say(_escape_markdown(str(exc)))
             self._set_status("GitHub profile check failed · no turn sent")
@@ -550,12 +563,111 @@ class ConsoleApp(App[None]):
 
     async def _consume_stream(
         self,
+        stream: Iterator[StreamEvent] | None,
+        local_id: str,
+        interaction_id: str,
+        *,
+        replay_prefix: str = "",
+        check_status_first: bool = False,
+    ) -> None:
+        """Retry reads only, never create; retain the displayed text prefix in memory."""
+        attempts = 0
+        while True:
+            self._retry_at = None
+            self._stream_phase = "Connecting to stream"
+            self._set_status(f"Connecting · {interaction_id}")
+            fatal = False
+            try:
+                if check_status_first:
+                    snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
+                    check_status_first = False
+                    if (
+                        is_terminal_status(snapshot.status)
+                        or snapshot.status == "requires_continuation"
+                    ):
+                        await self._finish_from_snapshot(local_id, snapshot)
+                        if snapshot.status == "requires_continuation":
+                            await self._show_requires_continuation()
+                        return
+                if stream is None:
+                    stream = await asyncio.to_thread(
+                        self.gateway.stream_interaction, interaction_id
+                    )
+                status = await self._consume_stream_once(
+                    stream, local_id, interaction_id, replay_prefix=replay_prefix
+                )
+                if is_terminal_status(status) or status == "requires_continuation":
+                    return
+            except Exception as exc:
+                error = describe_error(exc)
+                fatal = (
+                    error.http_code is not None
+                    and 400 <= error.http_code < 500
+                    and error.http_code not in {408, 429}
+                )
+                await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
+                if fatal:
+                    await self._append_agent_text("\n\n" + error.display())
+            finally:
+                if stream is not None:
+                    close = getattr(stream, "close", None)
+                    if close:
+                        try:
+                            await asyncio.to_thread(close)
+                        except Exception:
+                            pass
+                stream = None
+            if fatal or attempts >= len(self.RECONNECT_DELAYS):
+                self._stream_phase = "Automatic reconnect stopped"
+                self._set_status("Auto-reconnect stopped · use /continue to check the same run")
+                await self._append_agent_text(
+                    "\n\n> Automatic reconnect stopped. The cloud run may still be active. "
+                    "Use `/continue` to check the same Interaction; the prompt was not resent."
+                )
+                return
+            delay = self.RECONNECT_DELAYS[attempts]
+            attempts += 1
+            self._stream_phase = f"Disconnected · reconnect {attempts}/{len(self.RECONNECT_DELAYS)}"
+            self._retry_at = time.monotonic() + delay
+            self._set_status(f"Stream disconnected · retrying in {delay}s · same Interaction ID")
+            try:
+                try:
+                    await asyncio.wait_for(self._reconnect_wakeup.wait(), timeout=delay)
+                    self._reconnect_wakeup.clear()
+                except TimeoutError:
+                    pass
+                # Reconcile before opening another stream (also detects remote cancellation).
+                snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
+                if (
+                    is_terminal_status(snapshot.status)
+                    or snapshot.status == "requires_continuation"
+                ):
+                    await self._finish_from_snapshot(local_id, snapshot)
+                    if snapshot.status == "requires_continuation":
+                        await self._show_requires_continuation()
+                    return
+            except Exception as exc:
+                error = describe_error(exc)
+                if (
+                    error.http_code is not None
+                    and 400 <= error.http_code < 500
+                    and error.http_code not in {408, 429}
+                ):
+                    await self._append_agent_text("\n\n" + error.display())
+                    self._set_status("Reconnect blocked by API · use /continue after resolving it")
+                    return
+            finally:
+                self._retry_at = None
+            replay_prefix = self._interaction_output_text.get(interaction_id, "")
+
+    async def _consume_stream_once(
+        self,
         stream: Iterator[StreamEvent],
         local_id: str,
         interaction_id: str,
         *,
         replay_prefix: str = "",
-    ) -> None:
+    ) -> str:
         reported_status: str | None = None
         replay_matched = 0
         while True:
@@ -564,11 +676,16 @@ class ConsoleApp(App[None]):
                 break
             if not isinstance(event, StreamEvent):
                 continue
+            self._stream_phase = "Connected · listening"
+            self._last_stream_event = time.monotonic()
+            self._render_progress()
+            if event.event_type == "interaction.created":
+                self._set_status(f"Connected · {interaction_id}")
             if event.event_type == "step.start":
                 if event.step_type == "thought":
                     self._set_status("Agent is working…")
                 elif event.step_type:
-                    self._set_status(f"Agent step · {event.step_type}")
+                    self._set_status(f"Last agent step · {event.step_type}")
             elif event.event_type == "interaction.status_update" and event.status:
                 self._set_status(f"Interaction · {event.status}")
                 if is_terminal_status(event.status) or event.status == "requires_continuation":
@@ -615,8 +732,9 @@ class ConsoleApp(App[None]):
                     )
             else:
                 self._set_status(
-                    f"Stream ended · remote status is {status}; wait before starting another turn"
+                    f"Stream ended · remote status {status} · automatic recovery scheduled"
                 )
+            return status
         except Exception as exc:
             if reported_status:
                 await asyncio.to_thread(
@@ -633,11 +751,14 @@ class ConsoleApp(App[None]):
                     f"Stream disconnected ({type(exc).__name__}) · "
                     "status not confirmed; no new turn sent"
                 )
-                await self._append_agent_text(
-                    "\n\n> The stream ended before a terminal status was confirmed. "
-                    "The remote Interaction may still be running; "
-                    "do not start another turn yet.\n\n" + describe_error(exc).display()
-                )
+                error = describe_error(exc)
+                if (
+                    error.http_code is not None
+                    and 400 <= error.http_code < 500
+                    and error.http_code not in {408, 429}
+                ):
+                    raise
+            return reported_status or "unknown"
 
     async def _append_snapshot_details(self, snapshot: InteractionSnapshot) -> None:
         if snapshot.output_text:
@@ -747,6 +868,7 @@ class ConsoleApp(App[None]):
                 await asyncio.to_thread(
                     self.store.set_interaction_status, local_id, snapshot.status
                 )
+                self._reconnect_wakeup.set()
                 self._set_status(f"Remote terminal status confirmed · {snapshot.status}")
                 if snapshot.output_text:
                     await self._append_interaction_snapshot_output(
@@ -982,25 +1104,19 @@ class ConsoleApp(App[None]):
         )
         replay_prefix = self._interaction_output_text.get(interaction_id, "")
         await self._begin_agent_message(resumed=bool(replay_prefix))
+        self._reconnect_wakeup.clear()
+        self._stream_phase = "Checking remote status"
+        self._last_stream_event = None
+        self._retry_at = None
         self._set_status(f"Reattaching · {interaction_id}")
         try:
-            snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
-            if snapshot.status == "requires_continuation":
-                await asyncio.to_thread(
-                    self.store.set_interaction_status, local_id, snapshot.status
-                )
-                await self._append_snapshot_details(snapshot)
-                await self._show_requires_continuation()
-            elif is_terminal_status(snapshot.status):
-                await self._finish_from_snapshot(local_id, snapshot)
-            else:
-                stream = await asyncio.to_thread(self.gateway.stream_interaction, interaction_id)
-                await self._consume_stream(
-                    stream,
-                    local_id,
-                    interaction_id,
-                    replay_prefix=replay_prefix,
-                )
+            await self._consume_stream(
+                None,
+                local_id,
+                interaction_id,
+                replay_prefix=replay_prefix,
+                check_status_first=True,
+            )
         except Exception as exc:
             await self._handle_turn_error(exc)
         finally:

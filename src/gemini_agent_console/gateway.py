@@ -99,8 +99,13 @@ class GeminiGateway:
     def stream_interaction(self, interaction_id: str) -> Iterator[StreamEvent]:
         """Reattach to a background stream; Managed Agent reconnect replays from start."""
         stream = self._read_client.interactions.get(id=interaction_id, stream=True)
-        for event in stream:
-            yield StreamEvent.from_sdk(event)
+        try:
+            for event in stream:
+                yield StreamEvent.from_sdk(event)
+        finally:
+            close = getattr(stream, "close", None)
+            if close:
+                close()
 
     def cancel_interaction(self, interaction_id: str) -> InteractionSnapshot:
         result = self._read_client.interactions.cancel(id=interaction_id)

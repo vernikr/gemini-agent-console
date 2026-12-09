@@ -359,6 +359,8 @@ async def test_reattach_suppresses_replayed_text_and_appends_only_new_suffix() -
     store = SQLiteStore(":memory:")
     app = ConsoleApp(gateway, store, agent_id="agent-test")
 
+    app.RECONNECT_DELAYS = ()  # Exercise explicit manual recovery separately.
+
     async with app.run_test(size=(100, 35)) as pilot:
         await pilot.pause()
         await pilot.click("#prompt")
@@ -1025,4 +1027,166 @@ async def test_ambiguous_create_followup_explains_local_block_without_literal_ne
         assert r"\n\n> Client error" not in text
         assert "No new request was sent" in text
         assert len(gateway.create_calls) == 1
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_eof_reconnects_same_interaction_without_create_or_replayed_text():
+    gateway = ReplayOnReconnectGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    app.RECONNECT_DELAYS = (0.01, 0.01)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one("#prompt", Input).value = "hello"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        assert len(gateway.create_calls) == 1
+        assert gateway.stream_calls == ["int-1", "int-1"]
+        text = "\n".join(w.source for w in app.query(Markdown))
+        assert text.count("The answer is 42") == 1
+        assert store.latest_conversation().status == "completed"
+        assert not app._busy
+    store.close()
+
+
+class StreamRetryGateway(FakeGateway):
+    def __init__(self, code=None, forever=False):
+        super().__init__()
+        self.code = code
+        self.forever = forever
+
+    def get_interaction(self, interaction_id):
+        return InteractionSnapshot(interaction_id, "env-1", "in_progress")
+
+    def stream_interaction(self, interaction_id):
+        self.stream_calls.append(interaction_id)
+        if len(self.stream_calls) == 1 or self.forever:
+            if self.code:
+                error = RuntimeError("synthetic transport error")
+                error.code = self.code
+                raise error
+            raise ConnectionError("synthetic connection reset")
+        return iter(
+            [
+                StreamEvent(event_type="interaction.created"),
+                StreamEvent(event_type="step.delta", delta_type="text", text="Recovered"),
+                StreamEvent(event_type="interaction.completed", status="completed"),
+            ]
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [None, 429, 503])
+async def test_transient_stream_failures_retry_reads_only(code):
+    gateway = StreamRetryGateway(code=code)
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    app.RECONNECT_DELAYS = (0.01,)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one("#prompt", Input).value = "hello"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        assert len(gateway.create_calls) == 1
+        assert gateway.stream_calls == ["int-1", "int-1"]
+        assert store.latest_conversation().status == "completed"
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code, attempts", [(403, 1), (None, 3)])
+async def test_reconnect_stops_on_permission_error_or_retry_limit(code, attempts):
+    gateway = StreamRetryGateway(code=code, forever=True)
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    app.RECONNECT_DELAYS = (0.01, 0.01)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one("#prompt", Input).value = "hello"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        assert len(gateway.create_calls) == 1
+        assert len(gateway.stream_calls) == attempts
+        assert not app._busy
+        assert any("Automatic reconnect stopped" in w.source for w in app.query(Markdown))
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_reattached_connected_stream_does_not_keep_reconnecting_label():
+    from textual.widgets import Static
+
+    gateway = PausedStreamGateway()
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(agent_id="test", environment_id="env-1")
+    local_id = store.begin_interaction(conversation.conversation_id, None)
+    store.attach_remote_interaction(
+        local_id, remote_id="int-1", environment_id="env-1", status="in_progress"
+    )
+    # First manual status check must report in_progress, not this fixture's completed snapshot.
+    original = gateway.get_interaction
+    gateway.get_interaction = lambda iid: (
+        original(iid)
+        if gateway.release.is_set()
+        else InteractionSnapshot(iid, "env-1", "in_progress")
+    )
+    app = ConsoleApp(gateway, store, agent_id="test")
+    try:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.query_one("#prompt", Input).value = "/continue"
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            progress = str(app.query_one("#progress", Static).render())
+            assert "Connected" in progress
+            assert "last event" in progress
+            assert "Reconnecting" not in progress
+            gateway.release.set()
+            await app.workers.wait_for_complete()
+    finally:
+        gateway.release.set()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_wakes_reconnect_backoff_without_reopening_stream():
+    class WaitingGateway(FakeGateway):
+        cancelled = False
+
+        def get_interaction(self, interaction_id):
+            return InteractionSnapshot(
+                interaction_id, "env-1", "cancelled" if self.cancelled else "in_progress"
+            )
+
+        def stream_interaction(self, interaction_id):
+            self.stream_calls.append(interaction_id)
+            return iter([])
+
+        def cancel_interaction(self, interaction_id):
+            self.cancelled = True
+            return self.get_interaction(interaction_id)
+
+    gateway = WaitingGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    app.RECONNECT_DELAYS = (30,)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", Input)
+        prompt.value = "hello"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert app._retry_at is not None
+        prompt.value = "/cancel"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        await app.workers.wait_for_complete()
+        assert gateway.cancelled
+        assert gateway.stream_calls == ["int-1"]
+        assert len(gateway.create_calls) == 1
+        assert store.latest_conversation().status == "cancelled"
     store.close()

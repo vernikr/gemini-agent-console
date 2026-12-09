@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** **81 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** **89 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -198,3 +198,22 @@ resubmission until reconciled. A blocked local turn explains that no new request
 sent and points to `/conversations`, `/continue` or Gemini activity. Literal escaped
 newline artifacts in client-error rendering have been removed. This does not silently
 clear older unknown intents created by previous application versions.
+
+## Automatic stream recovery
+
+If a known Interaction stream ends while its status is nonterminal, or a transport /
+HTTP 429 / server error interrupts reading, the console automatically reconnects to
+that same ID. It never retries `interactions.create` or resends the prompt. The delays
+are 2, 4, 8, 15, 30, 30, 30 and 30 seconds (eight reconnect attempts per attachment).
+Before reopening, the console checks status and finishes immediately for terminal
+statuses or pauses for `requires_continuation`. Permission/authentication and other
+nontransient client errors stop recovery with a message. On exhaustion use `/continue`;
+the cloud run is not automatically cancelled. `/cancel` remains available during
+backoff, and confirmed cancellation wakes the wait. A quiet but still-open stream is
+not forcibly reopened merely because a tool takes time.
+
+The activity line distinguishes Connecting, Connected/listening, and Disconnected /
+retry countdown. A connected stream displays time since the last received event, not
+"Reconnecting" for the entire turn. The last step label describes the last reported
+agent step, not proof it is still executing. Replay text-prefix suppression is kept
+in process memory across automatic reconnects; it remains best-effort, not exactly-once.
