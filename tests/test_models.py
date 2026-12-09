@@ -56,7 +56,9 @@ def test_stream_projection_keeps_user_facing_text_only() -> None:
     assert not hasattr(secret, "signature")
 
 
-def test_terminal_status_detection_is_case_insensitive() -> None:
+def test_terminal_status_detection_is_case_insensitive_and_covers_incomplete() -> None:
     assert is_terminal_status("COMPLETED")
     assert is_terminal_status("cancelled")
+    assert is_terminal_status("INCOMPLETE")
     assert not is_terminal_status("in_progress")
+    assert not is_terminal_status("requires_continuation")

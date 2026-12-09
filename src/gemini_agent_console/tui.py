@@ -13,7 +13,7 @@ from .formatting import format_bytes
 from .models import EnvironmentSummary, InteractionSnapshot, StreamEvent, is_terminal_status
 from .store import ConversationRecord, SQLiteStore
 
-TERMINAL_CREATE_STATUSES = {"completed", "failed", "cancelled", "expired"}
+TERMINAL_CREATE_STATUSES = {"completed", "failed", "cancelled", "expired", "incomplete"}
 
 
 def _next_or_end(iterator: Iterator[Any]) -> tuple[bool, Any | None]:
@@ -246,8 +246,21 @@ class ConsoleApp(App[None]):
                     f"- `{e.code}`: {_escape_markdown(e.message)}" for e in snapshot.errors
                 )
                 await self._append_agent_text(f"\n\n**Interaction errors**\n\n{details}")
-            if is_terminal_status(status):
+            if status == "requires_continuation":
+                self._set_status("Interaction requires a continuation token · not supported yet")
+                await self._append_agent_text(
+                    "\n\n> Gemini requires a `continuation_token` to finish this Interaction. "
+                    "This console does not resume continuation tokens yet; do not chain another "
+                    "turn from it. Use `/new-chat` for a separate conversation or "
+                    "inspect Gemini activity."
+                )
+            elif is_terminal_status(status):
                 self._set_status(f"Finished · {status}")
+                if status == "incomplete":
+                    await self._append_agent_text(
+                        "\n\n> The Interaction finished with incomplete results; it cannot be used "
+                        "as the previous turn for a follow-up."
+                    )
             else:
                 self._set_status(
                     f"Stream ended · remote status is {status}; wait before starting another turn"
@@ -278,6 +291,11 @@ class ConsoleApp(App[None]):
                 f"- `{e.code}`: {_escape_markdown(e.message)}" for e in snapshot.errors
             )
             await self._append_agent_text(f"\n\n**Interaction errors**\n\n{details}")
+        if snapshot.status == "incomplete":
+            await self._append_agent_text(
+                "\n\n> The Interaction finished with incomplete results; it cannot be used "
+                "as the previous turn for a follow-up."
+            )
         self._set_status(f"Finished · {snapshot.status}")
 
     async def _handle_turn_error(self, exc: Exception) -> None:
@@ -472,6 +490,14 @@ class ConsoleApp(App[None]):
                 "Its create outcome may be unknown; do not resubmit the prompt automatically."
             )
             return
+        if conversation.status == "requires_continuation":
+            await self._say(
+                "Interaction "
+                f"`{conversation.latest_interaction_id}` requires a `continuation_token`, "
+                "which this console does not support yet. No follow-up will be sent. "
+                "Use `/new-chat` for a separate context or inspect Gemini activity."
+            )
+            return
 
         if conversation.status == "completed":
             self._conversation = conversation
@@ -581,7 +607,14 @@ class ConsoleApp(App[None]):
             item
             for item in await asyncio.to_thread(self.store.list_conversations)
             if item.environment_id == environment.environment_id
-            and item.status in {"creating", "in_progress", "requires_action", "outcome_unknown"}
+            and item.status
+            in {
+                "creating",
+                "in_progress",
+                "requires_action",
+                "requires_continuation",
+                "outcome_unknown",
+            }
         ]
         if matching:
             await self._say(

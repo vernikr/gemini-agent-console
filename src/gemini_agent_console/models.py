@@ -116,4 +116,10 @@ class StreamEvent:
 
 
 def is_terminal_status(status: str | None) -> bool:
-    return (status or "").casefold() in {"completed", "failed", "cancelled", "expired"}
+    return (status or "").casefold() in {
+        "completed",
+        "failed",
+        "cancelled",
+        "expired",
+        "incomplete",
+    }

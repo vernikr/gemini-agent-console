@@ -63,6 +63,22 @@ def test_unresolved_or_ambiguous_interaction_blocks_chained_turn() -> None:
     store.close()
 
 
+def test_requires_continuation_blocks_next_turn_until_token_support_exists() -> None:
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(agent_id="agent-test", environment_id="env-1")
+    local_id = store.begin_interaction(conversation.conversation_id, previous_id=None)
+    store.attach_remote_interaction(
+        local_id,
+        remote_id="int-needs-continuation",
+        environment_id="env-1",
+        status="requires_continuation",
+    )
+
+    with pytest.raises(RuntimeError, match="unresolved Interaction"):
+        store.begin_interaction(conversation.conversation_id, previous_id="int-needs-continuation")
+    store.close()
+
+
 def test_completed_interaction_allows_next_turn_and_updates_pointer() -> None:
     store = SQLiteStore(":memory:")
     conversation = store.create_conversation(agent_id="agent-test", environment_id="env-1")

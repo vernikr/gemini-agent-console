@@ -7,7 +7,7 @@
 ## Текущий статус реализации — 2026-12-08
 
 - Runtime обновлён на **Python 3.15.x** (`requires-python = ">=3.15,<3.16"`). Официальный Python 3.15.3 опубликован 8 декабря; реализация проверена на Python 3.15.2 и `google-genai 3.8.0` на Linux и macOS.
-- Runtime — Python 3.15.x; на macOS для `3c28974` выполнялись `uv sync`, `pytest` (**29 passed**), `ruff 0.17.6 check`, `ruff format --check`. После добавления теста в текущем локальном checkout Python 3.15.2: **30 passed**, Ruff check/format-check успешны; `target-version = "py315"`. GitHub Actions для `432be37`, `3c28974` и `a0c2796` завершился успешно.
+- Runtime — Python 3.15.x; на macOS для `3c28974` выполнялись `uv sync`, `pytest` (**29 passed**), `ruff 0.17.6 check`, `ruff format --check`. В текущем локальном checkout Python 3.15.2: **33 passed**, Ruff check/format-check успешны; `target-version = "py315"`. GitHub Actions для предыдущих commits `432be37`, `3c28974` и `a0c2796` завершился успешно; новый статусный regression increment проверяется локально.
 - Есть первый рабочий срез: Textual chat, Gemini SDK gateway с `v1beta`, background Interactions, потоковый адаптер, ID-only SQLite, список/выбор/удаление Environments, продолжение завершённого разговора и удалённая отмена с ожиданием terminal status.
 - P0 проверен только по SDK-схеме и официальной документации; **live API-запросов не выполнялось**. Реальный end-to-end Managed Agent stream ещё не проверен. Reattach сохранённого активного Interaction по ID теперь реализован, но его replay-поведение требует живой проверки.
 - Обычные тесты работают только с fake clients; локальные файлы и prompt/output в SQLite не сохраняются.
@@ -26,7 +26,7 @@
 
 - **Managed Agent / agent ID** — исполняемый Google harness, например текущий Antigravity preview. Для MVP можно закрепить один выбранный `agent_id`; не показывать выбор провайдера или модели.
 - **Environment** — удалённая Linux-среда с файлами и установленными пакетами. Она не является историей чата.
-- **Interaction** — отдельный ход пользователя и агента. Для продолжения диалога требуется `previous_interaction_id`.
+- **Interaction** — отдельный ход пользователя и агента. Для продолжения диалога требуется `previous_interaction_id`. Статус `incomplete` означает завершённый, но неполный результат и не годится для chaining; `requires_continuation` требует opaque `continuation_token`, поддержку которого TUI пока не реализует и поэтому оставляет такой run unresolved. [Interactions API status reference](https://ai.google.dev/api/interactions-api#Resource:Interaction)
 - **Локальная conversation-запись** — небольшой указатель в приложении: какой environment и какой последний Interaction относятся к конкретной беседе.
 
 Environment и история разговора независимы. Для продолжения в том же контексте нужно отправлять **оба** значения — environment ID и ID предыдущего завершённого Interaction. Если передать только environment, файлы останутся, но беседа начнётся с чистой истории; если передать только предыдущий Interaction, историю можно продолжить в новом environment. [8](https://ai.google.dev/gemini-api/docs/managed-agents-quickstart)
@@ -206,7 +206,8 @@ interactions(id, conversation_id, previous_id, status, started_at,
 
 - Реализованы paginated Environment list + API size/file count/last access, `use`, new chat in env и подтверждённый delete.
 - `/continue` умеет получить сохранённый активный Interaction по ID и заново подключить stream; отмена блокирует удаление Environment с известным незавершённым run. `/conversations` показывает полные ID для выбора и восстановления записи.
-- Осталось проверить reattach/replay на реальном Managed Agent и улучшить reconcile после потери сети. Managed Agent не даёт подтверждённый `event_id` cursor.
+- Статус `incomplete` обрабатывается как terminal, но не chainable; `requires_continuation` объясняется явно, блокирует следующий ход и удаление Environment, пока console не поддерживает opaque continuation token.
+- Осталось проверить reattach/replay на реальном Managed Agent. Официальная документация сообщает, что Managed Agent stream пока не выдаёт `event_id` cursor и при reconnect replay начинается с `interaction.created`; нужен живой тест и решение по защите от повторного отображения.
 - `outcome_unknown` и блокировка auto-resubmit реализованы и покрыты TUI-тестом. У `v1beta` Interactions API reference нет list/search endpoint, поэтому автоматический поиск run без ID не поддерживается; документированная безопасная процедура — вручную проверить Gemini activity и не повторять prompt до выяснения результата.
 
 ### P3 — hardening/release

@@ -61,6 +61,17 @@ class AmbiguousCreateGateway(FakeGateway):
         raise TimeoutError("Simulated lost create response")
 
 
+class IncompleteGateway(FakeGateway):
+    def create_interaction(self, **kwargs):
+        self.create_calls.append(kwargs)
+        return InteractionSnapshot(
+            interaction_id="int-incomplete",
+            environment_id=kwargs.get("environment_id") or "env-1",
+            status="incomplete",
+            output_text="Partial result",
+        )
+
+
 class ReattachingGateway(FakeGateway):
     def __init__(self) -> None:
         super().__init__()
@@ -154,6 +165,73 @@ async def test_ambiguous_create_is_not_retried_and_blocks_another_turn() -> None
         refreshed = store.get_conversation(conversation.conversation_id)
         assert refreshed is not None
         assert refreshed.status == "outcome_unknown"
+
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_interaction_is_terminal_but_not_chainable() -> None:
+    gateway = IncompleteGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = "Produce a bounded result"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        conversation = store.latest_conversation()
+        assert conversation is not None
+        assert conversation.status == "incomplete"
+        interaction = store.latest_interaction(conversation.conversation_id)
+        assert interaction is not None
+        assert interaction.completed_at is not None
+        assert gateway.stream_calls == []
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("incomplete results" in source for source in sources)
+
+        app.query_one("#prompt", Input).value = "Do not chain from incomplete output"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert len(gateway.create_calls) == 1
+
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_requires_continuation_is_explained_and_blocks_environment_delete() -> None:
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    conversation = store.create_conversation(agent_id="agent-test", environment_id="env-1")
+    local_id = store.begin_interaction(conversation.conversation_id, previous_id=None)
+    store.attach_remote_interaction(
+        local_id,
+        remote_id="int-needs-continuation",
+        environment_id="env-1",
+        status="requires_continuation",
+    )
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = f"/continue {conversation.conversation_id}"
+        await pilot.press("enter")
+        await pilot.pause()
+
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("continuation_token" in source for source in sources)
+        assert gateway.create_calls == []
+        assert gateway.stream_calls == []
+
+        app.query_one("#prompt", Input).value = "/delete-env env-1"
+        await pilot.press("enter")
+        await pilot.pause()
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("Deletion blocked" in source for source in sources)
+        assert app._pending_delete_id is None
 
     store.close()
 

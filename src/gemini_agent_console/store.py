@@ -117,7 +117,8 @@ class SQLiteStore:
         active = self._connection.execute(
             """SELECT local_id, status FROM interactions
                WHERE conversation_id = ? AND status IN
-                 ('creating', 'in_progress', 'requires_action', 'outcome_unknown')
+                 ('creating', 'in_progress', 'requires_action', 'requires_continuation',
+                  'outcome_unknown')
                ORDER BY started_at DESC LIMIT 1""",
             (conversation_id,),
         ).fetchone()
