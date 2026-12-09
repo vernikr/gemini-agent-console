@@ -7,7 +7,7 @@
 ## Текущий статус реализации — 2026-12-08
 
 - Runtime обновлён на **Python 3.15.x** (`requires-python = ">=3.15,<3.16"`). Официальный Python 3.15.3 опубликован 8 декабря; реализация проверена на Python 3.15.2 и `google-genai 3.8.0` на Linux и macOS.
-- На macOS выполнены `uv sync`, `pytest` (**26 passed**), `ruff check`, `ruff format --check`; `gma --version` отвечает `gma 0.1.0`.
+- На macOS выполнены `uv sync`, `pytest` (**28 passed**), `ruff check`, `ruff format --check`; `gma --version` отвечает `gma 0.1.0`. GitHub Actions на реализации commit `53c8422` завершился успешно.
 - Есть первый рабочий срез: Textual chat, Gemini SDK gateway с `v1beta`, background Interactions, потоковый адаптер, ID-only SQLite, список/выбор/удаление Environments, продолжение завершённого разговора и удалённая отмена с ожиданием terminal status.
 - P0 проверен только по SDK-схеме и официальной документации; **live API-запросов не выполнялось**. Реальный end-to-end Managed Agent stream ещё не проверен. Reattach сохранённого активного Interaction по ID теперь реализован, но его replay-поведение требует живой проверки.
 - Обычные тесты работают только с fake clients; локальные файлы и prompt/output в SQLite не сохраняются.
