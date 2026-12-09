@@ -72,6 +72,17 @@ class IncompleteGateway(FakeGateway):
         )
 
 
+class RequiresContinuationGateway(FakeGateway):
+    def create_interaction(self, **kwargs):
+        self.create_calls.append(kwargs)
+        return InteractionSnapshot(
+            interaction_id="int-requires-continuation",
+            environment_id=kwargs.get("environment_id") or "env-1",
+            status="requires_continuation",
+            output_text="More work is required",
+        )
+
+
 class ReattachingGateway(FakeGateway):
     def __init__(self) -> None:
         super().__init__()
@@ -85,6 +96,46 @@ class ReattachingGateway(FakeGateway):
             environment_id="env-1",
             status=status,
             output_text="Cloud response" if status == "completed" else None,
+        )
+
+
+class ReplayOnReconnectGateway(FakeGateway):
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_count = 0
+
+    def stream_interaction(self, interaction_id):
+        self.stream_calls.append(interaction_id)
+        if len(self.stream_calls) == 1:
+            events = [
+                StreamEvent(
+                    event_type="step.delta",
+                    delta_type="text",
+                    text="The answer is ",
+                )
+            ]
+        else:
+            events = [
+                StreamEvent(event_type="step.delta", delta_type="text", text="The "),
+                StreamEvent(event_type="step.delta", delta_type="text", text="answer"),
+                StreamEvent(event_type="step.delta", delta_type="text", text=" is "),
+                StreamEvent(event_type="step.delta", delta_type="text", text="42"),
+                StreamEvent(
+                    event_type="interaction.completed",
+                    interaction_id=interaction_id,
+                    status="completed",
+                ),
+            ]
+        return iter(events)
+
+    def get_interaction(self, interaction_id):
+        self.get_count += 1
+        status = "completed" if self.get_count >= 3 else "in_progress"
+        return InteractionSnapshot(
+            interaction_id=interaction_id,
+            environment_id="env-1",
+            status=status,
+            output_text="The answer is 42" if status == "completed" else None,
         )
 
 
@@ -201,6 +252,38 @@ async def test_incomplete_interaction_is_terminal_but_not_chainable() -> None:
 
 
 @pytest.mark.asyncio
+async def test_create_with_requires_continuation_does_not_open_stream() -> None:
+    gateway = RequiresContinuationGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = "Start a bounded task"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        conversation = store.latest_conversation()
+        assert conversation is not None
+        assert conversation.status == "requires_continuation"
+        assert gateway.stream_calls == []
+        assert len(gateway.create_calls) == 1
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("continuation_token" in source for source in sources)
+        assert any("More work is required" in source for source in sources)
+
+        app.query_one("#prompt", Input).value = "/delete-env env-1"
+        await pilot.press("enter")
+        await pilot.pause()
+        sources = [widget.source for widget in app.query(Markdown)]
+        assert any("Deletion blocked" in source for source in sources)
+        assert app._pending_delete_id is None
+
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_requires_continuation_is_explained_and_blocks_environment_delete() -> None:
     gateway = FakeGateway()
     store = SQLiteStore(":memory:")
@@ -270,6 +353,56 @@ async def test_conversations_command_shows_full_ids_for_resuming() -> None:
 
 
 @pytest.mark.asyncio
+async def test_reattach_suppresses_replayed_text_and_appends_only_new_suffix() -> None:
+    gateway = ReplayOnReconnectGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        await pilot.click("#prompt")
+        app.query_one("#prompt", Input).value = "Answer from the cloud"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        conversation = store.latest_conversation()
+        assert conversation is not None
+        assert conversation.status == "in_progress"
+        agent_sources = [
+            widget.source
+            for widget in app.query(Markdown)
+            if widget.source.startswith("**Gemini Agent**")
+        ]
+        assert len(agent_sources) == 1
+        assert "The answer is " in agent_sources[0]
+
+        app.query_one("#prompt", Input).value = f"/continue {conversation.conversation_id}"
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+
+        refreshed = store.get_conversation(conversation.conversation_id)
+        assert refreshed is not None
+        assert refreshed.status == "completed"
+        assert gateway.stream_calls == ["int-1", "int-1"]
+        assert len(gateway.create_calls) == 1
+        agent_sources = [
+            widget.source
+            for widget in app.query(Markdown)
+            if widget.source.startswith("**Gemini Agent**")
+        ]
+        assert len(agent_sources) == 2
+        rendered_outputs = "\n".join(agent_sources)
+        assert rendered_outputs.count("The answer is ") == 1
+        assert rendered_outputs.count("42") == 1
+
+        database_dump = "\n".join(store._connection.iterdump())
+        assert "The answer is" not in database_dump
+        assert "'42'" not in database_dump
+
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_tui_reattaches_to_an_unfinished_saved_interaction() -> None:
     gateway = ReattachingGateway()
     store = SQLiteStore(":memory:")
@@ -295,4 +428,10 @@ async def test_tui_reattaches_to_an_unfinished_saved_interaction() -> None:
         assert refreshed.status == "completed"
         assert gateway.stream_calls == ["int-1"]
         assert gateway.create_calls == []
+        agent_sources = [
+            widget.source
+            for widget in app.query(Markdown)
+            if widget.source.startswith("**Gemini Agent**")
+        ]
+        assert sum(source.count("Cloud response") for source in agent_sources) == 1
     store.close()

@@ -23,6 +23,19 @@ def _next_or_end(iterator: Iterator[Any]) -> tuple[bool, Any | None]:
         return False, None
 
 
+def _strip_replayed_prefix(prefix: str, matched: int, incoming: str) -> tuple[str, int]:
+    if matched >= len(prefix):
+        return incoming, matched
+    visible: list[str] = []
+    for character in incoming:
+        if matched < len(prefix) and character == prefix[matched]:
+            matched += 1
+        else:
+            matched = len(prefix)
+            visible.append(character)
+    return "".join(visible), matched
+
+
 class ConsoleApp(App[None]):
     TITLE = "Gemini Agent Console"
     SUB_TITLE = "Managed Agents · Cloud Environments"
@@ -48,6 +61,7 @@ class ConsoleApp(App[None]):
         self._active_local_id: str | None = None
         self._active_interaction_id: str | None = None
         self._active_markdown: Markdown | None = None
+        self._interaction_output_text: dict[str, str] = {}
         self._pending_delete_id: str | None = None
         self._cancel_requested = False
 
@@ -178,6 +192,10 @@ class ConsoleApp(App[None]):
             if snapshot.status in TERMINAL_CREATE_STATUSES:
                 await self._finish_from_snapshot(local_id, snapshot)
                 return
+            if snapshot.status == "requires_continuation":
+                await self._append_snapshot_details(snapshot)
+                await self._show_requires_continuation()
+                return
 
             self._set_status(f"Running · {snapshot.interaction_id}")
             stream = await asyncio.to_thread(
@@ -206,8 +224,11 @@ class ConsoleApp(App[None]):
         stream: Iterator[StreamEvent],
         local_id: str,
         interaction_id: str,
+        *,
+        replay_prefix: str = "",
     ) -> None:
-        terminal_status: str | None = None
+        reported_status: str | None = None
+        replay_matched = 0
         while True:
             has_event, event = await asyncio.to_thread(_next_or_end, stream)
             if not has_event:
@@ -221,39 +242,40 @@ class ConsoleApp(App[None]):
                     self._set_status(f"Agent step · {event.step_type}")
             elif event.event_type == "interaction.status_update" and event.status:
                 self._set_status(f"Interaction · {event.status}")
-                if is_terminal_status(event.status):
-                    terminal_status = event.status
+                if is_terminal_status(event.status) or event.status == "requires_continuation":
+                    reported_status = event.status
             elif event.event_type == "interaction.completed":
-                terminal_status = event.status or "completed"
+                reported_status = event.status or "completed"
             elif event.event_type in {"interaction.failed", "interaction.cancelled"}:
-                terminal_status = event.status or event.event_type.rsplit(".", 1)[-1]
+                reported_status = event.status or event.event_type.rsplit(".", 1)[-1]
 
             if event.text:
-                await self._append_agent_text(event.text)
-            if terminal_status:
+                text = event.text
+                if replay_prefix:
+                    text, replay_matched = _strip_replayed_prefix(
+                        replay_prefix, replay_matched, text
+                    )
+                if text:
+                    await self._append_interaction_text(interaction_id, text)
+            if reported_status:
                 break
 
         try:
             snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
             status = snapshot.status or "unknown"
-            if not is_terminal_status(status) and is_terminal_status(terminal_status):
-                status = terminal_status or status
+            if (
+                not is_terminal_status(status)
+                and reported_status
+                and (
+                    is_terminal_status(reported_status)
+                    or reported_status == "requires_continuation"
+                )
+            ):
+                status = reported_status
             await asyncio.to_thread(self.store.set_interaction_status, local_id, status)
-            if not self._has_streamed_output() and snapshot.output_text:
-                await self._append_agent_text(snapshot.output_text)
-            if snapshot.errors:
-                details = "\n".join(
-                    f"- `{e.code}`: {_escape_markdown(e.message)}" for e in snapshot.errors
-                )
-                await self._append_agent_text(f"\n\n**Interaction errors**\n\n{details}")
+            await self._append_snapshot_details(snapshot)
             if status == "requires_continuation":
-                self._set_status("Interaction requires a continuation token · not supported yet")
-                await self._append_agent_text(
-                    "\n\n> Gemini requires a `continuation_token` to finish this Interaction. "
-                    "This console does not resume continuation tokens yet; do not chain another "
-                    "turn from it. Use `/new-chat` for a separate conversation or "
-                    "inspect Gemini activity."
-                )
+                await self._show_requires_continuation()
             elif is_terminal_status(status):
                 self._set_status(f"Finished · {status}")
                 if status == "incomplete":
@@ -266,11 +288,14 @@ class ConsoleApp(App[None]):
                     f"Stream ended · remote status is {status}; wait before starting another turn"
                 )
         except Exception as exc:
-            if terminal_status:
+            if reported_status:
                 await asyncio.to_thread(
-                    self.store.set_interaction_status, local_id, terminal_status
+                    self.store.set_interaction_status, local_id, reported_status
                 )
-                self._set_status(f"Stream ended · terminal status: {terminal_status}")
+                if reported_status == "requires_continuation":
+                    await self._show_requires_continuation()
+                else:
+                    self._set_status(f"Stream ended · terminal status: {reported_status}")
             else:
                 await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
                 self._set_status(
@@ -282,15 +307,29 @@ class ConsoleApp(App[None]):
                     "The remote Interaction may still be running; do not start another turn yet."
                 )
 
-    async def _finish_from_snapshot(self, local_id: str, snapshot: InteractionSnapshot) -> None:
-        await asyncio.to_thread(self.store.set_interaction_status, local_id, snapshot.status)
+    async def _append_snapshot_details(self, snapshot: InteractionSnapshot) -> None:
         if snapshot.output_text:
-            await self._append_agent_text(snapshot.output_text)
+            await self._append_interaction_snapshot_output(
+                snapshot.interaction_id, snapshot.output_text
+            )
         if snapshot.errors:
             details = "\n".join(
-                f"- `{e.code}`: {_escape_markdown(e.message)}" for e in snapshot.errors
+                f"- `{error.code}`: {_escape_markdown(error.message)}" for error in snapshot.errors
             )
             await self._append_agent_text(f"\n\n**Interaction errors**\n\n{details}")
+
+    async def _show_requires_continuation(self) -> None:
+        self._set_status("Interaction requires a continuation token · not supported yet")
+        await self._append_agent_text(
+            "\n\n> Gemini requires a `continuation_token` to finish this Interaction. "
+            "This console does not resume continuation tokens yet; do not chain another "
+            "turn from it. Use `/new-chat` for a separate conversation or "
+            "inspect Gemini activity."
+        )
+
+    async def _finish_from_snapshot(self, local_id: str, snapshot: InteractionSnapshot) -> None:
+        await asyncio.to_thread(self.store.set_interaction_status, local_id, snapshot.status)
+        await self._append_snapshot_details(snapshot)
         if snapshot.status == "incomplete":
             await self._append_agent_text(
                 "\n\n> The Interaction finished with incomplete results; it cannot be used "
@@ -308,13 +347,15 @@ class ConsoleApp(App[None]):
                     snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
                 except Exception:
                     snapshot = None
-                if snapshot and is_terminal_status(snapshot.status):
+                if snapshot and (
+                    is_terminal_status(snapshot.status)
+                    or snapshot.status == "requires_continuation"
+                ):
                     reconciled_status = snapshot.status
                     await asyncio.to_thread(
                         self.store.set_interaction_status, local_id, snapshot.status
                     )
-                    if snapshot.output_text and not self._has_streamed_output():
-                        await self._append_agent_text(snapshot.output_text)
+                    await self._append_snapshot_details(snapshot)
                 else:
                     await asyncio.to_thread(self.store.mark_outcome_unknown, local_id)
             else:
@@ -325,7 +366,9 @@ class ConsoleApp(App[None]):
             "The prompt was not automatically resent. Check the remote Interaction status "
             "before trying again."
         )
-        if reconciled_status:
+        if reconciled_status == "requires_continuation":
+            await self._show_requires_continuation()
+        elif reconciled_status:
             self._set_status(f"Remote status reconciled · {reconciled_status}")
         else:
             self._set_status("Client error · remote outcome requires reconciliation")
@@ -361,8 +404,10 @@ class ConsoleApp(App[None]):
                     self.store.set_interaction_status, local_id, snapshot.status
                 )
                 self._set_status(f"Remote terminal status confirmed · {snapshot.status}")
-                if snapshot.output_text and not self._has_streamed_output():
-                    await self._append_agent_text(snapshot.output_text)
+                if snapshot.output_text:
+                    await self._append_interaction_snapshot_output(
+                        interaction_id, snapshot.output_text
+                    )
                 return
             self._set_status(
                 f"Remote status: {snapshot.status} · waiting for terminal status ({attempt + 1}/90)"
@@ -550,15 +595,27 @@ class ConsoleApp(App[None]):
             f"Reattaching to Interaction `{interaction_id}`. Managed Agent streams may replay "
             "events from the beginning; only user-facing text is shown."
         )
-        await self._begin_agent_message()
+        replay_prefix = self._interaction_output_text.get(interaction_id, "")
+        await self._begin_agent_message(resumed=bool(replay_prefix))
         self._set_status(f"Reattaching · {interaction_id}")
         try:
             snapshot = await asyncio.to_thread(self.gateway.get_interaction, interaction_id)
-            if is_terminal_status(snapshot.status):
+            if snapshot.status == "requires_continuation":
+                await asyncio.to_thread(
+                    self.store.set_interaction_status, local_id, snapshot.status
+                )
+                await self._append_snapshot_details(snapshot)
+                await self._show_requires_continuation()
+            elif is_terminal_status(snapshot.status):
                 await self._finish_from_snapshot(local_id, snapshot)
             else:
                 stream = await asyncio.to_thread(self.gateway.stream_interaction, interaction_id)
-                await self._consume_stream(stream, local_id, interaction_id)
+                await self._consume_stream(
+                    stream,
+                    local_id,
+                    interaction_id,
+                    replay_prefix=replay_prefix,
+                )
         except Exception as exc:
             await self._handle_turn_error(exc)
         finally:
@@ -674,8 +731,9 @@ class ConsoleApp(App[None]):
             "A new prompt is never automatically resent after an ambiguous create request."
         )
 
-    async def _begin_agent_message(self) -> None:
-        self._active_markdown = Markdown("**Gemini Agent**\n\n…")
+    async def _begin_agent_message(self, *, resumed: bool = False) -> None:
+        placeholder = "" if resumed else "…"
+        self._active_markdown = Markdown(f"**Gemini Agent**\n\n{placeholder}")
         await self.query_one("#transcript", VerticalScroll).mount(self._active_markdown)
         self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
 
@@ -686,12 +744,26 @@ class ConsoleApp(App[None]):
         await self._active_markdown.append(text)
         self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
 
-    def _has_streamed_output(self) -> bool:
-        return bool(
-            self._active_markdown
-            and self._active_markdown.source.strip()
-            not in {"", "**Gemini Agent**", "**Gemini Agent**\n\n…"}
+    async def _append_interaction_text(self, interaction_id: str, text: str) -> None:
+        if not text:
+            return
+        await self._append_agent_text(text)
+        self._interaction_output_text[interaction_id] = (
+            self._interaction_output_text.get(interaction_id, "") + text
         )
+
+    async def _append_interaction_snapshot_output(
+        self, interaction_id: str, output_text: str
+    ) -> None:
+        previous = self._interaction_output_text.get(interaction_id, "")
+        if not previous:
+            unseen = output_text
+        elif output_text.startswith(previous):
+            unseen = output_text[len(previous) :]
+        else:
+            # A shorter or divergent snapshot is not safe to append after streamed text.
+            unseen = ""
+        await self._append_interaction_text(interaction_id, unseen)
 
     async def _say(self, markdown: str) -> None:
         widget = Markdown(markdown)
