@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import secrets
 import shlex
+import subprocess
+import sys
 from collections.abc import Iterator
 from typing import Any
 
@@ -39,7 +41,32 @@ def _strip_replayed_prefix(prefix: str, matched: int, incoming: str) -> tuple[st
     return "".join(visible), matched
 
 
+class PromptInput(Input):
+    async def action_paste(self) -> None:
+        # Terminal.app sends Cmd-V as a Paste event. Other terminals may forward
+        # super+v: use the real macOS clipboard instead of Textual's private one.
+        if sys.platform == "darwin":
+            try:
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    ["/usr/bin/pbpaste"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=True,
+                )
+            except OSError, subprocess.SubprocessError:
+                self.app.notify("Could not read the macOS clipboard", severity="warning")
+                return
+            self.replace(result.stdout, *self.selection)
+        else:
+            super().action_paste()
+
+    BINDINGS = [Binding("super+v", "paste", "Paste", show=False)]
+
+
 class ConsoleApp(App[None]):
+    AUTO_FOCUS = "#prompt"
     TITLE = "Gemini Agent Console"
     SUB_TITLE = "Managed Agents · Cloud Environments"
     CSS = """
@@ -52,6 +79,7 @@ class ConsoleApp(App[None]):
     """
     BINDINGS = [
         Binding("ctrl+p", "command_palette", "Commands", priority=True),
+        Binding("super+c", "copy_selection", "Copy", show=False, priority=True),
         ("ctrl+c", "interrupt", "Cancel turn / quit"),
         ("ctrl+q", "quit", "Quit"),
         ("pageup", "history_up", "History up"),
@@ -78,7 +106,7 @@ class ConsoleApp(App[None]):
         yield Header()
         yield Static("Starting…", id="status")
         yield VerticalScroll(id="transcript")
-        yield Input(placeholder="Message the cloud agent, or type /help", id="prompt")
+        yield PromptInput(placeholder="Message the cloud agent, or type /help", id="prompt")
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -96,6 +124,31 @@ class ConsoleApp(App[None]):
             self._set_status(
                 f"Ready · last conversation {latest.conversation_id[:8]} · use /continue to resume"
             )
+
+    def copy_to_clipboard(self, text: str) -> None:
+        if sys.platform != "darwin":
+            super().copy_to_clipboard(text)
+            return
+        try:
+            subprocess.run(
+                ["/usr/bin/pbcopy"],
+                input=text,
+                text=True,
+                timeout=2,
+                check=True,
+                capture_output=True,
+            )
+        except OSError, subprocess.SubprocessError:
+            self.notify("Could not write to the macOS clipboard", severity="warning")
+            return
+        self._clipboard = text
+
+    def action_copy_selection(self) -> None:
+        selected = self.screen.get_selected_text()
+        if not selected and isinstance(self.focused, Input):
+            selected = self.focused.selected_text
+        if selected:
+            self.copy_to_clipboard(selected)
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         value = event.value.strip()

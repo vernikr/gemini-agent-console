@@ -694,3 +694,57 @@ async def test_bulk_delete_wrong_token_busy_guard_and_partial_failure():
         assert not gateway.deleted
         assert app._pending_delete_all is None
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_prompt_is_focused_at_start_and_terminal_paste_does_not_submit():
+    from textual import events
+
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", Input)
+        assert app.focused is prompt
+        prompt.post_message(events.Paste("pasted message"))
+        await pilot.pause()
+        assert prompt.value == "pasted message"
+        assert not gateway.create_calls
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_mac_copy_and_paste_use_native_clipboard(monkeypatch):
+    from types import SimpleNamespace
+
+    from textual.widgets import input as input_module
+
+    from gemini_agent_console import tui
+
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(stdout="native paste", returncode=0)
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        monkeypatch.setattr(tui.sys, "platform", "darwin")
+        monkeypatch.setattr(tui.subprocess, "run", fake_run)
+        prompt = app.query_one("#prompt", Input)
+        prompt.value = "copy this"
+        prompt.selection = input_module.Selection(0, len(prompt.value))
+        await pilot.press("super+c")
+        await pilot.pause()
+        assert calls[-1][0] == ["/usr/bin/pbcopy"]
+        assert calls[-1][1]["input"] == "copy this"
+        await pilot.press("super+v")
+        await pilot.pause()
+        assert calls[-1][0] == ["/usr/bin/pbpaste"]
+        assert prompt.value == "native paste"
+        assert not gateway.create_calls
+    store.close()
