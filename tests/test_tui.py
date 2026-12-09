@@ -802,3 +802,87 @@ async def test_mac_history_selection_auto_copies_to_system_clipboard(monkeypatch
         await pilot.pause()
         assert copied and "Selected transcript text" in copied[-1]
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_command_suggestions_filter_navigate_complete_without_executing():
+    from textual.widgets import OptionList
+
+    gateway = FakeGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    async with app.run_test(size=(100, 35)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", Input)
+        prompt.value = "/delete"
+        await pilot.pause()
+        menu = app.query_one("#commands", OptionList)
+        assert menu.display
+        assert app._completion_matches == ["/delete-env", "/delete-all-env"]
+        await pilot.press("down", "tab")
+        await pilot.pause()
+        assert prompt.value == "/delete-all-env"
+        assert app._pending_delete_all is None
+        assert not gateway.create_calls
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not menu.display
+        prompt.value = "ordinary text"
+        await pilot.pause()
+        assert not menu.display
+        prompt.value = "/de"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert prompt.value == "/delete-env "
+        assert app._pending_delete_id is None
+    store.close()
+
+
+class PausedListGateway(FakeGateway):
+    def __init__(self):
+        import threading
+
+        super().__init__()
+        self.release = threading.Event()
+        self.fail = False
+
+    def list_environments(self):
+        if not self.release.wait(15):
+            raise TimeoutError("Test did not release the list")
+        if self.fail:
+            raise RuntimeError("Simulated network error")
+        return super().list_environments()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_global_progress_animates_while_command_waits_and_clears_afterward(fail):
+    from textual.widgets import Static
+
+    gateway = PausedListGateway()
+    gateway.fail = fail
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="test")
+    try:
+        async with app.run_test(size=(100, 35)) as pilot:
+            await pilot.pause()
+            app.query_one("#prompt", Input).value = "/env"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            progress = app.query_one("#progress", Static)
+            assert app._activities
+            first = str(progress.render())
+            assert "/env" in first
+            await pilot.resize_terminal(90, 30)
+            await pilot.pause(0.3)
+            assert str(progress.render()) != first
+            assert app._command_running
+            gateway.release.set()
+            await app.workers.wait_for_complete()
+            assert not app._activities
+            assert not app._command_running
+            assert "Ready" in str(progress.render())
+    finally:
+        gateway.release.set()
+        store.close()

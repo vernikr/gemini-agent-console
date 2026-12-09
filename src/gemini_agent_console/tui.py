@@ -5,20 +5,57 @@ import secrets
 import shlex
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
+from functools import wraps
 from typing import Any
 
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.widgets import Footer, Header, Input, Markdown, Static
+from textual.widgets import Footer, Header, Input, Markdown, OptionList, Static
+from textual.widgets.option_list import Option
 
 from .formatting import format_bytes
 from .models import EnvironmentSummary, InteractionSnapshot, StreamEvent, is_terminal_status
 from .store import ConversationRecord, SQLiteStore
 
 TERMINAL_CREATE_STATUSES = {"completed", "failed", "cancelled", "expired", "incomplete"}
+
+
+COMMANDS = {
+    "/help": "Show commands and shortcuts",
+    "/env": "List cloud Environments",
+    "/use": "Select Environment · /use <id>",
+    "/new": "New Environment on the next message",
+    "/new-chat": "New chat in the current Environment",
+    "/continue": "Resume conversation · /continue [id]",
+    "/conversations": "Show saved conversation IDs/statuses",
+    "/cancel": "Request remote cancellation",
+    "/delete-env": "Delete one Environment · /delete-env <id>",
+    "/delete-all-env": "Delete ALL listed Environments · confirmation y/n",
+}
+
+
+def activity(label):
+    """Track overlapping operations without pretending to know percent complete."""
+
+    def decorate(method):
+        @wraps(method)
+        async def tracked(self, *args, **kwargs):
+            token = object()
+            self._activities[token] = (label, time.monotonic())
+            self._render_progress()
+            try:
+                return await method(self, *args, **kwargs)
+            finally:
+                self._activities.pop(token, None)
+                self._render_progress()
+
+        return tracked
+
+    return decorate
 
 
 def _next_or_end(iterator: Iterator[Any]) -> tuple[bool, Any | None]:
@@ -62,7 +99,25 @@ class PromptInput(Input):
         else:
             super().action_paste()
 
-    BINDINGS = [Binding("super+v", "paste", "Paste", show=False)]
+    BINDINGS = [
+        Binding("super+v", "paste", "Paste", show=False),
+        Binding("tab", "complete_command", "Complete", show=False),
+        Binding("up", "previous_command", "Previous command", show=False),
+        Binding("down", "next_command", "Next command", show=False),
+        Binding("escape", "hide_commands", "Close suggestions", show=False),
+    ]
+
+    def action_complete_command(self) -> None:
+        self.app.complete_command()
+
+    def action_previous_command(self) -> None:
+        self.app.move_command(-1)
+
+    def action_next_command(self) -> None:
+        self.app.move_command(1)
+
+    def action_hide_commands(self) -> None:
+        self.app.query_one("#commands", OptionList).display = False
 
 
 class ConsoleApp(App[None]):
@@ -75,6 +130,9 @@ class ConsoleApp(App[None]):
     #transcript { height: 1fr; min-height: 1; border: round $accent; padding: 0 1;
                   overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable; }
     #transcript Markdown { height: auto; margin: 0 0 1 0; }
+    #progress { height: 1; padding: 0 1; color: $accent; }
+    #commands { height: auto; max-height: 7; margin: 0 1; border: round $accent; }
+    #command-hint { height: 1; padding: 0 1; color: $text-muted; }
     #prompt { height: 3; margin: 0 1; }
     """
     BINDINGS = [
@@ -103,15 +161,25 @@ class ConsoleApp(App[None]):
         self._pending_delete_all: tuple[str, tuple[str, ...]] | None = None
         self._cancel_requested = False
         self._selection_copy_timer = None
+        self._activities: dict[object, tuple[str, float]] = {}
+        self._command_running = False
+        self._completion_matches: list[str] = []
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static("Starting…", id="status")
+        yield Static("Ready", id="progress")
         yield VerticalScroll(id="transcript")
-        yield PromptInput(placeholder="Message the cloud agent, or type /help", id="prompt")
+        yield OptionList(id="commands")
+        yield Static(
+            "/ commands · ↑/↓ choose · Tab complete · Enter send · Esc close", id="command-hint"
+        )
+        yield PromptInput(placeholder="Message or / command · /help · /delete-all-env", id="prompt")
         yield Footer()
 
     async def on_mount(self) -> None:
+        self.query_one("#commands", OptionList).display = False
+        self.set_interval(0.1, self._render_progress)
         self.watch(self.screen, "selections", self._selection_changed, init=False)
         await self._say(
             "# Gemini Agent Console\n\n"
@@ -119,7 +187,8 @@ class ConsoleApp(App[None]):
             "current folder or upload local files.\n\n"
             "Type a message to start a new cloud Environment, or use `/help`.\n"
             "Commands: `/env`, `/use <environment-id>`, `/new`, `/new-chat`, `/continue`, "
-            "`/conversations`, `/cancel`, `/delete-env <id>`."
+            "`/conversations`, `/cancel`, `/delete-env <id>`, `/delete-all-env`.\n"
+            "Type `/` for suggestions; use arrows and Tab to complete."
         )
         self._set_status("New cloud Environment · Gemini Managed Agent")
         latest = self.store.latest_conversation()
@@ -167,9 +236,84 @@ class ConsoleApp(App[None]):
         if selected:
             self.copy_to_clipboard(selected)
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "prompt":
+            return
+        value = event.value
+        menu = self.query_one("#commands", OptionList)
+        self._completion_matches = [
+            command
+            for command in COMMANDS
+            if value.startswith("/") and " " not in value and command.startswith(value)
+        ]
+        menu.clear_options()
+        for command in self._completion_matches:
+            menu.add_option(Option(f"{command}  —  {COMMANDS[command]}", id=command))
+        menu.display = bool(self._completion_matches)
+        if self._completion_matches:
+            menu.highlighted = 0
+
+    def move_command(self, delta: int) -> None:
+        menu = self.query_one("#commands", OptionList)
+        if menu.display and self._completion_matches:
+            menu.highlighted = ((menu.highlighted or 0) + delta) % len(self._completion_matches)
+            menu.scroll_to_highlight()
+
+    def complete_command(self) -> bool:
+        menu = self.query_one("#commands", OptionList)
+        if not menu.display or not self._completion_matches:
+            return False
+        command = self._completion_matches[menu.highlighted or 0]
+        prompt = self.query_one("#prompt", Input)
+        prompt.value = command + (" " if command in {"/use", "/delete-env"} else "")
+        prompt.cursor_position = len(prompt.value)
+        menu.display = False
+        prompt.focus()
+        return True
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id == "commands":
+            self.complete_command()
+
+    def _render_progress(self) -> None:
+        if not self.is_mounted:
+            return
+        widgets = list(self.screen_stack[0].query("#progress"))
+        if not widgets:
+            return
+        widget = widgets[0]
+        if not self._activities:
+            widget.update("Ready")
+            return
+        label, started = next(reversed(self._activities.values()))
+        elapsed = time.monotonic() - started
+        frame = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.monotonic() * 10) % 10]
+        extra = f" · {len(self._activities)} operations" if len(self._activities) > 1 else ""
+        widget.update(f"{frame} {label} · {elapsed:.1f}s{extra}")
+
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         value = event.value.strip()
+        if value.startswith("/") and value not in COMMANDS and " " not in value:
+            if self.complete_command():
+                return
         event.input.value = ""
+        self.query_one("#commands", OptionList).display = False
+        if self._command_running:
+            self.notify("An operation is already running; please wait.")
+            event.input.value = value
+            return
+        self._command_running = True
+        self.run_worker(self._submit_value(value), group="commands", exit_on_error=False)
+
+    async def _submit_value(self, value: str) -> None:
+        try:
+            await self._process_submission(value)
+        except Exception as exc:
+            await self._say(f"Operation failed (`{type(exc).__name__}`); not retried.")
+        finally:
+            self._command_running = False
+
+    async def _process_submission(self, value: str) -> None:
         if not value:
             return
         if self._pending_delete_all is not None or self._pending_delete_id is not None:
@@ -203,8 +347,9 @@ class ConsoleApp(App[None]):
                 "Waiting for the create response; no remote Interaction ID to cancel yet."
             )
             return
-        await self._cancel_active()
+        self.run_worker(self._cancel_active(), group="cancellation", exit_on_error=False)
 
+    @activity("Agent turn")
     async def _start_turn(self, prompt: str) -> None:
         if self._busy:
             await self._say(
@@ -469,6 +614,7 @@ class ConsoleApp(App[None]):
         else:
             self._set_status("Client error · remote outcome requires reconciliation")
 
+    @activity("Requesting cancellation")
     async def _cancel_active(self) -> None:
         interaction_id = self._active_interaction_id
         local_id = self._active_local_id
@@ -518,6 +664,7 @@ class ConsoleApp(App[None]):
             "within 90 seconds. Wait for `/continue` recovery before starting another turn."
         )
 
+    @activity("Command")
     async def _handle_command(self, raw: str) -> None:
         try:
             parts = shlex.split(raw[1:])
@@ -528,6 +675,10 @@ class ConsoleApp(App[None]):
             await self._show_help()
             return
         command, *args = parts
+        if self._activities:
+            token = next(reversed(self._activities))
+            self._activities[token] = (f"/{command}", time.monotonic())
+            self._render_progress()
         command = command.casefold().replace("_", "-")
         if self._busy and command not in {
             "help",
@@ -691,6 +842,7 @@ class ConsoleApp(App[None]):
             exit_on_error=False,
         )
 
+    @activity("Reconnecting")
     async def _reattach_interaction(
         self, conversation: ConversationRecord, local_id: str, interaction_id: str
     ) -> None:
@@ -790,6 +942,7 @@ class ConsoleApp(App[None]):
             "New Environments will not be included."
         )
 
+    @activity("Deleting Environments")
     async def _confirm_all_environments_delete(self, token: str) -> None:
         pending = self._pending_delete_all
         self._pending_delete_all = None
@@ -797,7 +950,8 @@ class ConsoleApp(App[None]):
             await self._say("Bulk confirmation did not match. Nothing was deleted; request again.")
             return
         deleted = 0
-        for environment_id in pending[1]:
+        for index, environment_id in enumerate(pending[1], 1):
+            self._set_status(f"Deleting Environment {index}/{len(pending[1])} · {environment_id}")
             try:
                 await asyncio.to_thread(self.gateway.delete_environment, environment_id)
             except Exception as exc:
@@ -836,6 +990,7 @@ class ConsoleApp(App[None]):
         )
         self._set_status("Deletion pending explicit confirmation")
 
+    @activity("Deleting Environment")
     async def _confirm_environment_delete(self, confirmation: str) -> None:
         environment_id = self._pending_delete_id
         if not environment_id or confirmation != environment_id[-6:]:

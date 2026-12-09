@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** **48 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** **51 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -78,3 +78,19 @@ a key event to Textual. F6 explicitly copies the current selection as a fallback
 Both single and bulk deletion now ask for `y` + Enter (or `n` to cancel), with no
 random token to copy. Clipboard writes happen only for selected text, never the
 entire transcript.
+
+## Progress and command completion
+
+A persistent global activity line animates with the operation name and elapsed time
+for agent turns, reattachment, commands, cancellation and deletion. Bulk deletion
+also shows the current item count. This is an activity indicator, not a fabricated
+completion percentage or proof that a remote agent is making useful progress.
+Network commands run in Textual workers, leaving rendering, resize and input responsive.
+Only one submitted command executes at a time; additional submissions are preserved
+in the input with a notification instead of racing the in-flight command.
+
+Type `/` to see command suggestions and descriptions, including `/delete-all-env`.
+Type a prefix to filter, use Up/Down to select, Tab or a mouse click to complete,
+and Escape to close. Enter on an incomplete command fills the selection without
+executing it; Enter on the full command submits it. Destructive commands still
+require the separate `y` + Enter confirmation.
