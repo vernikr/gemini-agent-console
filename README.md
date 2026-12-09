@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** first implementation increment is in place. The SDK surface was checked with `google-genai 3.8.0` on Python 3.15.2, and the mocked test suite passes; no live Gemini API call has been made. Reattachment of an unfinished Interaction after app restart is still pending.
+> **Status:** first implementation increment is in place. The SDK surface was checked with `google-genai 3.8.0` on Python 3.15.2, and the mocked test suite passes; no live Gemini API call has been made. Reattachment of an unfinished Interaction after app restart is still pending. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
