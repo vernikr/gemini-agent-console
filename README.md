@@ -2,7 +2,7 @@
 
 An early-stage, Gemini-only terminal console for Google Managed Agents and cloud Environments. The local program is an API client and TUI; agent execution and working files stay in Google's cloud Environment.
 
-> **Status:** **35 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
+> **Status:** **38 mocked tests pass** on Python 3.15.2; Ruff 0.17.6 checks `py315` (lint and format-check), and GitHub Actions passes on `macos-15-intel`. A one-off live smoke test in disposable remote Environments verified create, background status, text-event mapping, completion, cancellation, and replay from `interaction.created`; all test Interactions and Environments were deleted. `/continue` deduplicates an already displayed text prefix in process memory. Because Managed Agent streams provide no event-ID cursor, this is best-effort, not exactly-once. Prompts and outputs are not persisted locally; ordinary CI makes no live Gemini API calls. See [`docs/design.md`](docs/design.md) for the accepted architecture and scope.
 
 ## Principles
 
@@ -39,3 +39,15 @@ To use a different Keychain service name, set `GMA_KEYCHAIN_SERVICE`. For local 
 ## Current scope
 
 The first increment provides the API adapter, streamed chat UI, local ID/status index, Environment list/use/delete, chaining from a completed Interaction, remote cancellation with status confirmation, and reattachment to a saved active Interaction. `incomplete` is terminal but cannot be chained; `requires_continuation` remains unresolved because the console does not yet handle its opaque continuation token. Since Managed Agent reconnect may replay from `interaction.created` without event-ID cursors, the console suppresses an already displayed text prefix in process memory; fixture tests cover replay split across different delta boundaries and final-snapshot deduplication. A live smoke on dedicated disposable remote Environments also confirmed the replay starts at `interaction.created`; all test Interactions and Environments were deleted. This is best-effort, not exactly-once, and no transcript is persisted. The current `v1beta` Interactions API reference exposes create, get-by-ID, cancel-by-ID, and delete-by-ID, but no list/search endpoint; if create returns no ID, the safe recovery is a manual Gemini activity check, with automatic resubmission disabled. Python 3.15 is the required runtime; the project targets 3.15.x, not 3.13. Ordinary CI has no live Gemini calls.
+
+## Terminal interaction
+
+Turns and reattachments run in Textual workers so incoming text can render while the
+stream is open, and resize, cancellation and scrolling remain responsive. The transcript
+follows new text only when already at the bottom; scrolling up preserves your reading
+position. Use the mouse wheel or scrollbar in terminals with mouse reporting, or
+Page Up / Page Down (Fn-Up / Fn-Down on a Mac keyboard). Apple Terminal may not forward
+mouse-wheel events to the application; a mouse-reporting terminal such as iTerm2 is
+needed for in-app wheel scrolling in that case. Resizing triggers a full layout/repaint.
+Only text actually emitted by the API can be streamed: tool execution can have quiet
+periods, and private thought summaries/signatures are not displayed.

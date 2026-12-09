@@ -5,6 +5,7 @@ import shlex
 from collections.abc import Iterator
 from typing import Any
 
+from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
 from textual.widgets import Footer, Header, Input, Markdown, Static
@@ -42,12 +43,16 @@ class ConsoleApp(App[None]):
     CSS = """
     Screen { layout: vertical; }
     #status { height: 1; padding: 0 1; background: $panel; color: $text; }
-    #transcript { height: 1fr; border: round $accent; padding: 0 1; }
-    #prompt { dock: bottom; margin: 0 1; }
+    #transcript { height: 1fr; min-height: 1; border: round $accent; padding: 0 1;
+                  overflow-x: hidden; overflow-y: auto; scrollbar-gutter: stable; }
+    #transcript Markdown { height: auto; margin: 0 0 1 0; }
+    #prompt { height: 3; margin: 0 1; }
     """
     BINDINGS = [
         ("ctrl+c", "interrupt", "Cancel turn / quit"),
         ("ctrl+q", "quit", "Quit"),
+        ("pageup", "history_up", "History up"),
+        ("pagedown", "history_down", "History down"),
     ]
 
     def __init__(self, gateway: Any, store: SQLiteStore, *, agent_id: str) -> None:
@@ -96,7 +101,10 @@ class ConsoleApp(App[None]):
         if value.startswith(("/", ":")):
             await self._handle_command(value)
             return
-        await self._start_turn(value)
+        if self._busy:
+            await self._say("A turn is already running. Use Ctrl-C or `/cancel`.")
+            return
+        self.run_worker(self._start_turn(value), group="interaction", exit_on_error=False)
 
     async def action_interrupt(self) -> None:
         if not self._busy:
@@ -576,7 +584,11 @@ class ConsoleApp(App[None]):
                 "Environment rather than chaining from a non-completed Interaction."
             )
             return
-        await self._reattach_interaction(conversation, interaction.local_id, interaction.remote_id)
+        self.run_worker(
+            self._reattach_interaction(conversation, interaction.local_id, interaction.remote_id),
+            group="interaction",
+            exit_on_error=False,
+        )
 
     async def _reattach_interaction(
         self, conversation: ConversationRecord, local_id: str, interaction_id: str
@@ -732,7 +744,7 @@ class ConsoleApp(App[None]):
         )
 
     async def _begin_agent_message(self, *, resumed: bool = False) -> None:
-        placeholder = "" if resumed else "…"
+        placeholder = ""
         self._active_markdown = Markdown(f"**Gemini Agent**\n\n{placeholder}")
         await self.query_one("#transcript", VerticalScroll).mount(self._active_markdown)
         self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
@@ -741,8 +753,11 @@ class ConsoleApp(App[None]):
         if self._active_markdown is None:
             await self._say(text)
             return
+        transcript = self.query_one("#transcript", VerticalScroll)
+        follow = transcript.is_vertical_scroll_end
         await self._active_markdown.append(text)
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        if follow:
+            transcript.scroll_end(animate=False, immediate=False)
 
     async def _append_interaction_text(self, interaction_id: str, text: str) -> None:
         if not text:
@@ -766,9 +781,22 @@ class ConsoleApp(App[None]):
         await self._append_interaction_text(interaction_id, unseen)
 
     async def _say(self, markdown: str) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        follow = transcript.is_vertical_scroll_end
         widget = Markdown(markdown)
-        await self.query_one("#transcript", VerticalScroll).mount(widget)
-        self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
+        await transcript.mount(widget)
+        if follow:
+            transcript.scroll_end(animate=False, immediate=False)
+
+    def on_resize(self, event: events.Resize) -> None:
+        # Force a complete repaint after the terminal changes its cell geometry.
+        self.refresh(layout=True, repaint=True)
+
+    def action_history_up(self) -> None:
+        self.query_one("#transcript", VerticalScroll).scroll_page_up(animate=False)
+
+    def action_history_down(self) -> None:
+        self.query_one("#transcript", VerticalScroll).scroll_page_down(animate=False)
 
     def _set_status(self, message: str) -> None:
         if self.is_running:

@@ -435,3 +435,138 @@ async def test_tui_reattaches_to_an_unfinished_saved_interaction() -> None:
         ]
         assert sum(source.count("Cloud response") for source in agent_sources) == 1
     store.close()
+
+
+class PausedStreamGateway(FakeGateway):
+    """Hold the stream open until the test (or cancellation) releases it."""
+
+    def __init__(self):
+        import threading
+
+        super().__init__()
+        self.release = threading.Event()
+        self.cancelled = False
+
+    def stream_interaction(self, interaction_id):
+        yield StreamEvent(event_type="step.delta", delta_type="text", text="First fragment")
+        if not self.release.wait(15):
+            raise TimeoutError("Test did not release the stream")
+        if not self.cancelled:
+            yield StreamEvent(event_type="step.delta", delta_type="text", text=" and second")
+        yield StreamEvent(
+            event_type="interaction.cancelled" if self.cancelled else "interaction.completed",
+            status="cancelled" if self.cancelled else "completed",
+        )
+
+    def get_interaction(self, interaction_id):
+        return InteractionSnapshot(
+            interaction_id,
+            "env-1",
+            "cancelled" if self.cancelled else "completed",
+            output_text="First fragment" if self.cancelled else "First fragment and second",
+        )
+
+    def cancel_interaction(self, interaction_id):
+        self.cancelled = True
+        self.release.set()
+        return self.get_interaction(interaction_id)
+
+
+@pytest.mark.asyncio
+async def test_stream_renders_before_completion_and_resize_remains_responsive():
+    from textual.containers import VerticalScroll
+
+    gateway = PausedStreamGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+    try:
+        async with app.run_test(size=(100, 35)) as pilot:
+            await pilot.click("#prompt")
+            prompt = app.query_one("#prompt", Input)
+            prompt.value = "hello"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert app._busy
+            assert any("First fragment" in w.source for w in app.query(Markdown))
+            assert not gateway.release.is_set()
+            for width, height in [(50, 16), (120, 40), (80, 24)]:
+                await pilot.resize_terminal(width, height)
+                await pilot.pause()
+                transcript = app.query_one("#transcript", VerticalScroll)
+                assert transcript.region.bottom <= prompt.region.y
+                assert prompt.region.bottom <= height - 1
+                assert transcript.size.height > 0
+            prompt.value = "/help"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert any("/cancel" in w.source for w in app.query(Markdown))
+            assert app._busy
+            gateway.release.set()
+            await app.workers.wait_for_complete()
+            assert any("First fragment and second" in w.source for w in app.query(Markdown))
+    finally:
+        gateway.release.set()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_is_processed_while_stream_is_waiting():
+    gateway = PausedStreamGateway()
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(gateway, store, agent_id="agent-test")
+    try:
+        async with app.run_test(size=(100, 35)) as pilot:
+            await pilot.click("#prompt")
+            app.query_one("#prompt", Input).value = "hello"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert app._busy
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert gateway.cancelled
+            assert not app._busy
+    finally:
+        gateway.release.set()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_wheel_scroll_and_stream_updates_preserve_history_position():
+    from textual import events
+    from textual.containers import VerticalScroll
+
+    store = SQLiteStore(":memory:")
+    app = ConsoleApp(FakeGateway(), store, agent_id="agent-test")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await app._begin_agent_message()
+        await app._append_agent_text("\n\n".join(f"Line {i}" for i in range(100)))
+        await pilot.pause()
+        transcript = app.query_one("#transcript", VerticalScroll)
+        transcript.scroll_end(animate=False)
+        await pilot.pause()
+        bottom = transcript.scroll_y
+        assert bottom > 0
+        transcript.post_message(
+            events.MouseScrollUp(
+                transcript,
+                5,
+                5,
+                0,
+                -1,
+                0,
+                False,
+                False,
+                False,
+            )
+        )
+        await pilot.pause(0.3)
+        assert transcript.scroll_y < bottom
+        reading_position = transcript.scroll_y
+        await app._append_agent_text("\n\nNew streamed fragment")
+        await pilot.pause()
+        assert transcript.scroll_y == reading_position
+        await pilot.press("pageup")
+        await pilot.pause()
+        assert transcript.scroll_y < reading_position
+    store.close()
